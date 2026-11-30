@@ -21,6 +21,6 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: Compile check
-        run: python -m compileall -q github_search.py
+        run: python -m compileall -q github_search.py send_report.py
       - name: Unit tests
-        run: python -m unittest -v test_github_search
+        run: python -m unittest discover -v -p "test_*.py"

@@ -9,6 +9,11 @@ name: UiPath Search
 # (Settings -> Secrets and variables -> Actions) holding a fine-grained
 # personal access token with "Contents: Read-only" and "Metadata: Read-only"
 # on the repositories to search. It is used automatically when present.
+#
+# Email: when the secrets GMAIL_USERNAME and GMAIL_APP_PASSWORD exist, the
+# Excel workbook and JSON report are emailed after each run (to
+# GMAIL_USERNAME, or to the comma-separated REPORT_EMAIL_TO secret if set).
+# GMAIL_APP_PASSWORD must be a Gmail App Password, not the account password.
 
 on:
   workflow_dispatch:
@@ -29,6 +34,11 @@ on:
         default: false
       include_archived:
         description: "Include archived repositories"
+        required: false
+        type: boolean
+        default: true
+      send_email:
+        description: "Email the report (needs the GMAIL_USERNAME and GMAIL_APP_PASSWORD secrets)"
         required: false
         type: boolean
         default: true
@@ -67,6 +77,19 @@ jobs:
         run: |
           mkdir -p results
           python github_search.py
+          # Keep a copy of the run summary for the email body.
+          cp "$GITHUB_STEP_SUMMARY" results/summary.md || true
+
+      - name: Email report
+        if: success() && inputs.send_email
+        env:
+          MAIL_USERNAME: ${{ secrets.GMAIL_USERNAME }}
+          MAIL_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          MAIL_TO: ${{ secrets.REPORT_EMAIL_TO }}
+          REPORT_DIR: results
+          REPORT_SUBJECT: "GitHub UiPath Search: ${{ inputs.search_terms }} (${{ inputs.owner || github.repository_owner }})"
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: python send_report.py
 
       - name: Upload results
         if: always()

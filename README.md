@@ -38,6 +38,42 @@ automatically when it exists.
 
 The **Tests** workflow runs the unit tests on every push and pull request.
 
+## Email the report (Gmail)
+
+The **UiPath Search** workflow can email the Excel workbook and JSON report
+after every run, with the run summary as the message body and a link to the
+run. Setup takes a few minutes and is done once:
+
+1. Turn on **2-Step Verification** for the Google account
+   ([myaccount.google.com/security](https://myaccount.google.com/security)).
+   Gmail only issues App Passwords to accounts with it enabled.
+2. Create an **App Password** at
+   [myaccount.google.com/apppasswords](https://myaccount.google.com/apppasswords)
+   (name it e.g. "GitHub UiPath Search"). Google shows a 16-character
+   password once; copy it.
+3. In this repository go to **Settings -> Secrets and variables -> Actions ->
+   New repository secret** and add:
+
+   | Secret | Value |
+   |--------|-------|
+   | `GMAIL_USERNAME` | the Gmail address that sends the report |
+   | `GMAIL_APP_PASSWORD` | the 16-character App Password (spaces are fine) |
+   | `REPORT_EMAIL_TO` | optional: comma-separated recipients; default is `GMAIL_USERNAME` |
+
+4. Run the workflow. The **send_email** box is ticked by default; untick it
+   to skip the email for one run.
+
+The addresses live in secrets, so they never appear in this public
+repository. If the secrets are missing the email step is skipped and the run
+still succeeds. A wrong password fails the **Email report** step with a
+message pointing at the App Password. When nothing matches, an email is still
+sent saying so, without a workbook. To stop using it, delete the App Password
+in your Google account (that revokes it immediately) and remove the secrets.
+
+`send_report.py` uses only the standard library and also works with other
+SMTP providers through `SMTP_HOST` and `SMTP_PORT` (465 = TLS, 587 =
+STARTTLS).
+
 ## Scoring
 
 The **reported `Score`** is a static value per `Match Type`:
@@ -405,7 +441,7 @@ running in an interactive terminal, the tool prompts for it.
 ## Tests
 
 ```bash
-python -m unittest -v test_github_search
+python -m unittest discover -v -p "test_*.py"
 ```
 
-All HTTP calls are stubbed; no network access is needed.
+All HTTP and SMTP calls are stubbed; no network access is needed.
