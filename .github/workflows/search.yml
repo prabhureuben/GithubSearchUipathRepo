@@ -1,0 +1,78 @@
+name: UiPath Search
+
+# Run manually from the Actions tab: "UiPath Search" -> "Run workflow".
+# Results appear on the run page (job summary) and as a downloadable
+# "search-results" artifact holding the .xlsx workbook and .json report.
+#
+# Token: the built-in GITHUB_TOKEN can read PUBLIC repositories of any owner.
+# To search PRIVATE repositories, add a repository secret named SEARCH_TOKEN
+# (Settings -> Secrets and variables -> Actions) holding a fine-grained
+# personal access token with "Contents: Read-only" and "Metadata: Read-only"
+# on the repositories to search. It is used automatically when present.
+
+on:
+  workflow_dispatch:
+    inputs:
+      search_terms:
+        description: "Comma-separated search terms (case-insensitive), e.g. cancel,business partner"
+        required: true
+        type: string
+      owner:
+        description: "GitHub user or organization to search (blank = this repository's owner)"
+        required: false
+        type: string
+        default: ""
+      include_forks:
+        description: "Include forked repositories"
+        required: false
+        type: boolean
+        default: false
+      include_archived:
+        description: "Include archived repositories"
+        required: false
+        type: boolean
+        default: true
+      log_level:
+        description: "Log level"
+        required: false
+        type: choice
+        default: INFO
+        options: [INFO, DEBUG, WARNING, ERROR]
+
+permissions:
+  contents: read
+
+jobs:
+  search:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run search
+        env:
+          GITHUB_TOKEN: ${{ secrets.SEARCH_TOKEN || github.token }}
+          GITHUB_OWNER: ${{ inputs.owner || github.repository_owner }}
+          SEARCH_TERMS: ${{ inputs.search_terms }}
+          INCLUDE_FORKS: ${{ inputs.include_forks }}
+          INCLUDE_ARCHIVED: ${{ inputs.include_archived }}
+          LOG_LEVEL: ${{ inputs.log_level }}
+          MAX_THREADS: "4"
+          MAX_FILE_THREADS: "4"
+          OUTPUT_DIR: results
+        run: |
+          mkdir -p results
+          python github_search.py
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: search-results
+          path: results/
+          if-no-files-found: warn
+          retention-days: 14

@@ -2,12 +2,13 @@
 #
 # Created By: Prabu Munuswamy
 #
-"""GitLab Intelligent Search Tool.
+"""GitHub UiPath Search Tool.
 
-Searches all projects in a GitLab group (including subgroups) for files whose
-paths match a set of search terms, scores the matches, and writes the results
-to a timestamped three-sheet .xlsx workbook ('Xaml Results',
-'object Repo Results' and 'Results Guide').
+Searches every repository of a GitHub user or organization for files whose
+paths, UiPath XAML content or Object Repository names match a set of search
+terms, scores the matches, and writes the results to a timestamped
+three-sheet .xlsx workbook ('Xaml Results', 'object Repo Results' and
+'Results Guide') plus a JSON report.
 
 Targets Python 3.8+ and uses only the standard library. Configuration is read
 from environment variables so the tool runs non-interactively in CI; when a
@@ -33,15 +34,18 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from xml.sax.saxutils import escape as _xml_escape
 
-logger = logging.getLogger("gitlab_search")
+logger = logging.getLogger("github_search")
 
 # -------------------------------
 # CONSTANTS
 # -------------------------------
-DEFAULT_GITLAB_URL = "https://gitlab.com/api/v4"
+DEFAULT_API_URL = "https://api.github.com"
+GITHUB_API_VERSION = "2022-11-28"
+USER_AGENT = "github-uipath-search"
+RATE_LIMIT_MAX_WAIT = 900     # seconds; longer rate-limit resets abort the run
 DEFAULT_MAX_THREADS = 5
-# Per-project file/metadata fetch concurrency (content + object-repo passes).
-# Peak simultaneous GitLab API calls is ~ MAX_THREADS x MAX_FILE_THREADS.
+# Per-repo file/metadata fetch concurrency (content + object-repo passes).
+# Peak simultaneous GitHub API calls is ~ MAX_THREADS x MAX_FILE_THREADS.
 DEFAULT_MAX_FILE_THREADS = 4
 REQUEST_TIMEOUT = 30          # seconds per HTTP request
 MAX_RETRIES = 4               # attempts on retryable failures
@@ -97,7 +101,7 @@ _NOT_FOUND = object()
 # compared the same way. An always-on dot-prefix rule (any segment starting
 # with ".") covers .data/.images/.design/.git and any future dot-folder.
 # Dot-file names exempt from the dot-prefix rule when INCLUDE_DOTFILES is unset.
-DEFAULT_INCLUDE_DOTFILES = frozenset({".gitlab-ci.yml"})
+DEFAULT_INCLUDE_DOTFILES = frozenset()
 DEFAULT_EXCLUDE_NAMES = frozenset({
     "objects", "entities", "local", "tmh", "screenshots", "settings",
     "templates", "storage", "package", "project", "codedworkflows",
@@ -120,8 +124,8 @@ class ConfigError(Exception):
     """Raised when required configuration is missing or invalid."""
 
 
-class GitLabAPIError(Exception):
-    """Raised when a GitLab API call fails (so it is never mistaken for an
+class GitHubAPIError(Exception):
+    """Raised when a GitHub API call fails (so it is never mistaken for an
     empty result set)."""
 
 
@@ -131,15 +135,16 @@ class GitLabAPIError(Exception):
 class Config:
     """Resolved runtime configuration."""
 
-    def __init__(self, gitlab_url, token, group_id, search_input,
+    def __init__(self, api_url, token, owner, search_input,
                  max_threads, output_file, search_mode="path",
                  exclude_names=None, exclude_dotfolders=True,
                  search_input_raw=None,
                  max_file_threads=DEFAULT_MAX_FILE_THREADS,
-                 include_dotfiles=frozenset()):
-        self.gitlab_url = gitlab_url
+                 include_dotfiles=frozenset(), include_forks=False,
+                 include_archived=True):
+        self.api_url = api_url
         self.token = token
-        self.group_id = group_id
+        self.owner = owner
         self.search_input = search_input
         # Original-case search string, used ONLY by object-repository matching
         # so a camelCase term like "BusinessPartner" tokenizes to
@@ -149,8 +154,8 @@ class Config:
         self.search_input_raw = (search_input if search_input_raw is None
                                   else search_input_raw)
         self.max_threads = max_threads
-        # Per-project file/metadata fetch concurrency (levels 2 and 3),
-        # independent of project-level max_threads (level 1).
+        # Per-repo file/metadata fetch concurrency (levels 2 and 3),
+        # independent of repo-level max_threads (level 1).
         self.max_file_threads = max_file_threads
         self.output_file = output_file
         self.search_mode = search_mode
@@ -160,6 +165,9 @@ class Config:
         # Lower-cased dot-file NAMES exempt from the dot-prefix rule (final
         # path segment only).
         self.include_dotfiles = frozenset(include_dotfiles)
+        # Repository filters applied when listing the owner's repositories.
+        self.include_forks = include_forks
+        self.include_archived = include_archived
 
 
 def _resolve(env, is_tty, name, prompt, secret=False):
@@ -178,6 +186,24 @@ def _resolve(env, is_tty, name, prompt, secret=False):
     return ""
 
 
+_TRUE_VALUES = ("1", "true", "yes", "y", "on")
+_FALSE_VALUES = ("0", "false", "no", "n", "off")
+
+
+def _env_bool(env, name, default):
+    """Parse a true/false environment variable; invalid values -> default."""
+    raw = env.get(name, "").strip().lower()
+    if not raw:
+        return default
+    if raw in _TRUE_VALUES:
+        return True
+    if raw in _FALSE_VALUES:
+        return False
+    logger.warning("%s=%r is not true/false; using default %s",
+                   name, raw, default)
+    return default
+
+
 def load_config(env=None, is_tty=None):
     """Build a Config from environment variables with an interactive fallback.
 
@@ -189,17 +215,22 @@ def load_config(env=None, is_tty=None):
     if is_tty is None:
         is_tty = sys.stdin.isatty()
 
-    gitlab_url = env.get("GITLAB_URL", "").strip() or DEFAULT_GITLAB_URL
+    api_url = (env.get("GITHUB_API_URL", "").strip()
+               or DEFAULT_API_URL).rstrip("/")
 
-    token = _resolve(env, is_tty, "GITLAB_TOKEN", "Paste GitLab Token: ",
+    # The token is optional: anonymous access works for public repositories
+    # but GitHub limits it to 60 requests/hour, which is rarely enough.
+    token = _resolve(env, is_tty, "GITHUB_TOKEN",
+                     "Paste GitHub token (Enter for anonymous): ",
                      secret=True)
     if not token:
-        raise ConfigError("GITLAB_TOKEN is required (set the environment "
-                          "variable or run interactively).")
+        logger.warning("GITHUB_TOKEN is not set: using anonymous access "
+                       "(public repositories only, 60 requests/hour)")
 
-    group_id = _resolve(env, is_tty, "GROUP_ID", "Enter Group ID: ")
-    if not group_id:
-        raise ConfigError("GROUP_ID is required (set the environment "
+    owner = _resolve(env, is_tty, "GITHUB_OWNER",
+                     "Enter GitHub user or organization: ")
+    if not owner:
+        raise ConfigError("GITHUB_OWNER is required (set the environment "
                           "variable or run interactively).")
 
     search_input = _resolve(
@@ -283,7 +314,7 @@ def load_config(env=None, is_tty=None):
 
     # INCLUDE_DOTFILES: allow-list of dot-file names (final segment only) that
     # the dot-prefix rule must not drop.
-    #   unset        -> {".gitlab-ci.yml"}
+    #   unset        -> empty (no dot-files are searched)
     #   empty string -> allow-list disabled
     #   comma list   -> lower-cased, trimmed names replace the default
     raw_include = env.get("INCLUDE_DOTFILES")
@@ -296,8 +327,13 @@ def load_config(env=None, is_tty=None):
             if name.strip()
         )
 
-    return Config(gitlab_url, token, group_id, search_input, max_threads,
+    include_forks = _env_bool(env, "INCLUDE_FORKS", False)
+    include_archived = _env_bool(env, "INCLUDE_ARCHIVED", True)
+
+    return Config(api_url, token, owner, search_input, max_threads,
                   output_file, search_mode=search_mode,
+                  include_forks=include_forks,
+                  include_archived=include_archived,
                   include_dotfiles=include_dotfiles,
                   exclude_names=exclude_names,
                   exclude_dotfolders=exclude_dotfolders,
@@ -306,22 +342,61 @@ def load_config(env=None, is_tty=None):
 
 
 def build_headers(token):
-    """Build the request headers carrying the private token."""
-    return {"PRIVATE-TOKEN": token}
+    """Build the GitHub REST API request headers.
+
+    The token is sent as a Bearer token when present (anonymous access works
+    for public repositories but is limited to 60 requests/hour). GitHub
+    rejects requests without a User-Agent, so one is always sent.
+    """
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": GITHUB_API_VERSION,
+        "User-Agent": USER_AGENT,
+    }
+    if token:
+        headers["Authorization"] = "Bearer %s" % token
+    return headers
 
 
 # -------------------------------
 # API CALLS
 # -------------------------------
-def _do_get(url, headers):
-    """Perform a GET with a timeout and retry/backoff; return (status, bytes).
+def _rate_limit_wait(status, resp_headers):
+    """Seconds to wait before retrying a rate-limited response, else None.
 
-    Retries network errors and HTTP 429/5xx with exponential backoff. Does NOT
-    retry 401/403 (auth) or 404 (not found): those are returned to the caller
-    as (status, bytes) so each caller can apply its own policy (get_request
-    raises on 404; get_raw_file maps 404 to _NOT_FOUND). Raises GitLabAPIError
-    only on an unexpected HTTP status or after retries are exhausted. The token
-    value is never logged (URLs/status only).
+    GitHub signals rate limiting with 429, or with 403 plus either a
+    Retry-After header (secondary limit) or X-RateLimit-Remaining: 0 (primary
+    limit, reset time in X-RateLimit-Reset). A plain 403 (no permission) is
+    not a rate limit and returns None.
+    """
+    if status not in (403, 429) or resp_headers is None:
+        return None
+    retry_after = resp_headers.get("Retry-After")
+    if retry_after:
+        try:
+            return max(0.0, float(retry_after))
+        except (TypeError, ValueError):
+            pass
+    if resp_headers.get("X-RateLimit-Remaining") == "0":
+        try:
+            reset = float(resp_headers.get("X-RateLimit-Reset", ""))
+        except (TypeError, ValueError):
+            return None
+        return max(0.0, reset - time.time()) + 1.0
+    if status == 429:
+        return 0.0
+    return None
+
+
+def _do_get(url, headers):
+    """GET with timeout, retry/backoff and rate-limit handling.
+
+    Returns (status, body_bytes, response_headers). Retries network errors,
+    HTTP 5xx and rate-limit responses (waiting for the advertised reset, up to
+    RATE_LIMIT_MAX_WAIT seconds). Does NOT retry 401/403/404/409/422: those
+    are returned to the caller so each can apply its own policy. Raises
+    GitHubAPIError on any other unexpected status or after retries are
+    exhausted. The token is never logged (URLs/status only).
     """
     last_error = None
 
@@ -332,24 +407,37 @@ def _do_get(url, headers):
 
         try:
             response = urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT)
-            return response.getcode(), response.read()
+            return response.getcode(), response.read(), response.headers
 
         except urllib.error.HTTPError as exc:
             status = exc.code
-            if status in (401, 403, 404):
-                # Non-retryable; hand back to the caller to apply its policy.
-                return status, b""
-            if status == 429 or 500 <= status <= 599:
+            resp_headers = exc.headers
+            wait = _rate_limit_wait(status, resp_headers)
+            if wait is not None:
+                if wait > RATE_LIMIT_MAX_WAIT:
+                    raise GitHubAPIError(
+                        "GitHub rate limit exceeded for %s; resets in %.0fs "
+                        "(use a token, or lower MAX_THREADS)" % (url, wait)
+                    ) from exc
                 last_error = exc
-                retry_after = exc.headers.get("Retry-After") if exc.headers \
-                    else None
-                wait = _backoff_seconds(attempt, retry_after)
+                wait = max(wait, _backoff_seconds(attempt, None))
+                logger.warning("Rate limited (HTTP %d) for %s; waiting %.1fs "
+                               "(attempt %d/%d)", status, url, wait,
+                               attempt + 1, MAX_RETRIES)
+                time.sleep(wait)
+                continue
+            if status in (401, 403, 404, 409, 422):
+                # Non-retryable; hand back to the caller to apply its policy.
+                return status, b"", resp_headers
+            if 500 <= status <= 599:
+                last_error = exc
+                wait = _backoff_seconds(attempt, None)
                 logger.warning("HTTP %d for %s; retrying in %.1fs "
                                "(attempt %d/%d)", status, url, wait,
                                attempt + 1, MAX_RETRIES)
                 time.sleep(wait)
                 continue
-            raise GitLabAPIError(
+            raise GitHubAPIError(
                 "Unexpected HTTP %d for %s" % (status, url)) from exc
 
         except (urllib.error.URLError, socket.timeout) as exc:
@@ -361,80 +449,124 @@ def _do_get(url, headers):
             time.sleep(wait)
             continue
 
-    raise GitLabAPIError(
+    raise GitHubAPIError(
         "Request to %s failed after %d attempts: %s"
         % (url, MAX_RETRIES, last_error))
 
 
-def get_request(url, headers):
-    """Perform a GET request returning parsed JSON (design S8.3).
-
-    Reuses the shared _do_get retry/backoff loop. Raises GitLabAPIError on
-    401/403 (auth) and 404 (not found) so a failed call is never mistaken for
-    an empty result set (group/tree 404 still raises - preserved contract S11).
-    The token value is never logged.
-    """
-    status, body = _do_get(url, headers)
-
+def _check_status(status, url):
+    """Raise GitHubAPIError for a non-success status from _do_get."""
     if status in (401, 403):
-        raise GitLabAPIError(
+        raise GitHubAPIError(
             "Authentication/authorization failed (HTTP %d) for %s"
             % (status, url))
     if status == 404:
-        raise GitLabAPIError(
-            "Resource not found (HTTP 404) for %s" % url)
+        raise GitHubAPIError("Resource not found (HTTP 404) for %s" % url)
+    if status == 409:
+        # GitHub answers 409 Conflict for the tree of an empty repository.
+        raise GitHubAPIError("Repository is empty (HTTP 409) for %s" % url)
+    if status == 422:
+        raise GitHubAPIError("Unprocessable request (HTTP 422) for %s" % url)
 
+
+def _get_json(url, headers):
+    """GET a JSON endpoint; return (parsed_json, response_headers)."""
+    status, body, resp_headers = _do_get(url, headers)
+    _check_status(status, url)
     try:
-        return json.loads(body.decode("utf-8"))
+        return json.loads(body.decode("utf-8")), resp_headers
     except json.JSONDecodeError as exc:
-        raise GitLabAPIError(
+        raise GitHubAPIError(
             "Invalid JSON in response from %s: %s" % (url, exc)) from exc
 
 
-def get_raw_file(gitlab_url, project_id, file_path, ref, headers):
-    """Fetch one file's raw content from the GitLab raw endpoint (design S8.3).
+def get_request(url, headers):
+    """GET a JSON endpoint and return the parsed body.
 
-    GET {gitlab_url}/projects/{project_id}/repository/files/{enc}/raw?ref={ref}
-    where enc = urllib.parse.quote(file_path, safe="") so every "/" -> "%2F".
-
-    Returns the decoded UTF-8 text (str) on HTTP 200, or the module sentinel
-    _NOT_FOUND on HTTP 404 (file or ref absent) so the caller can try the next
-    ref candidate. 401/403 raise GitLabAPIError. Reuses _do_get so 404 is NOT
-    retried; bytes are decoded with errors="replace" so a binary blob cannot
-    crash decoding. The token is never logged.
+    Raises GitHubAPIError on 401/403/404/409/422 so a failed call is never
+    mistaken for an empty result set.
     """
-    enc = urllib.parse.quote(file_path, safe="")
-    url = ("%s/projects/%s/repository/files/%s/raw?ref=%s"
-           % (gitlab_url, project_id, enc,
-              urllib.parse.quote(str(ref), safe="")))
+    return _get_json(url, headers)[0]
 
-    status, body = _do_get(url, headers)
+
+_LINK_NEXT = re.compile(r'<([^>]+)>\s*;\s*rel="next"')
+
+
+def _next_link(resp_headers):
+    """Return the rel="next" URL from a GitHub Link header, or None."""
+    if resp_headers is None:
+        return None
+    link = resp_headers.get("Link") or ""
+    match = _LINK_NEXT.search(link)
+    return match.group(1) if match else None
+
+
+def get_all_pages(url, headers):
+    """Fetch every page of a paginated list endpoint (100 per page).
+
+    Follows the Link: rel="next" header that GitHub returns, so it works for
+    every list endpoint regardless of its paging style.
+    """
+    results = []
+    separator = "&" if "?" in url else "?"
+    next_url = url + separator + "per_page=100"
+
+    while next_url:
+        data, resp_headers = _get_json(next_url, headers)
+        if not data:
+            break
+        results.extend(data)
+        next_url = _next_link(resp_headers)
+
+    return results
+
+
+def _quote_path(path):
+    """URL-encode a repository file path, keeping '/' separators."""
+    return urllib.parse.quote(path, safe="/")
+
+
+def get_raw_file(api_url, full_name, file_path, ref, headers):
+    """Fetch one file's raw content via the GitHub Contents API.
+
+    GET {api_url}/repos/{owner}/{repo}/contents/{path}?ref={ref} with the
+    raw media type, which returns the file bytes directly (works for files up
+    to 100 MB, unlike the base64 JSON form which stops at 1 MB).
+
+    Returns the decoded UTF-8 text on HTTP 200, or the module sentinel
+    _NOT_FOUND on HTTP 404 so the caller can try the next ref candidate.
+    401/403 raise GitHubAPIError. Bytes are decoded with errors="replace" so a
+    binary blob cannot crash decoding.
+    """
+    url = ("%s/repos/%s/contents/%s?ref=%s"
+           % (api_url, full_name, _quote_path(file_path),
+              urllib.parse.quote(str(ref), safe="")))
+    raw_headers = dict(headers)
+    raw_headers["Accept"] = "application/vnd.github.raw+json"
+
+    status, body, _ = _do_get(url, raw_headers)
 
     if status == 404:
         return _NOT_FOUND
-    if status in (401, 403):
-        raise GitLabAPIError(
-            "Authentication/authorization failed (HTTP %d) for %s"
-            % (status, url))
+    _check_status(status, url)
     return body.decode("utf-8", errors="replace")
 
 
-def fetch_file_text(gitlab_url, project, file_path, headers):
-    """Return the file's text on the first ref that has it, else None (S8.4).
+def fetch_file_text(api_url, repo, file_path, headers):
+    """Return the file's text on the first ref that has it, else None.
 
-    Builds a de-duplicated ref list from
-    (project.default_branch, "main", "master") and tries each once. Returns the
-    first text that is not _NOT_FOUND (a str, possibly ""), or None after every
-    ref 404s. Worst case is len(refs) round-trips (<=3) because 404 is not
-    retried.
+    Builds a de-duplicated ref list from (repo.default_branch, "main",
+    "master") and tries each once. Returns the first text that is not
+    _NOT_FOUND (a str, possibly ""), or None after every ref 404s.
     """
     refs = []
-    for cand in (project.get("default_branch"), "main", "master"):
+    for cand in (repo.get("default_branch"), "main", "master"):
         if cand and cand not in refs:
             refs.append(cand)
 
     for ref in refs:
-        text = get_raw_file(gitlab_url, project["id"], file_path, ref, headers)
+        text = get_raw_file(api_url, repo["full_name"], file_path, ref,
+                            headers)
         if text is not _NOT_FOUND:
             return text
 
@@ -452,43 +584,80 @@ def _backoff_seconds(attempt, retry_after):
     return BACKOFF_BASE * (2 ** attempt)
 
 
-def get_all_pages(url, headers):
-    """Fetch every page of a paginated endpoint (100 per page)."""
-    results = []
-    page = 1
+def get_repo_tree(api_url, repo, headers):
+    """Return every entry of a repository's default-branch tree.
 
-    while True:
-        separator = "&" if "?" in url else "?"
-        full_url = url + separator + "page=%d&per_page=100" % page
-        data = get_request(full_url, headers)
-
-        if not data:
-            break
-
-        results.extend(data)
-        page += 1
-
-    return results
+    Uses GET /repos/{owner}/{repo}/git/trees/{branch}?recursive=1, which
+    returns the whole tree in one call. Entries carry "path" and "type"
+    ("blob" for files, "tree" for folders). An empty repository answers 409
+    and raises GitHubAPIError. GitHub truncates trees above 100,000 entries
+    or 7 MB; that is logged as a warning and the partial tree is used.
+    """
+    branch = repo.get("default_branch") or "HEAD"
+    url = ("%s/repos/%s/git/trees/%s?recursive=1"
+           % (api_url, repo["full_name"],
+              urllib.parse.quote(branch, safe="")))
+    data = get_request(url, headers)
+    if data.get("truncated"):
+        logger.warning("Tree for %s is truncated by GitHub; some files were "
+                       "not scanned", repo["full_name"])
+    return data.get("tree", [])
 
 
 # -------------------------------
-# FETCH PROJECTS USING GROUP ID
+# LIST REPOSITORIES FOR AN OWNER
 # -------------------------------
-def get_projects(group_id, gitlab_url, headers):
-    """Fetch all projects in a group, including subgroups."""
-    logger.info("Fetching projects for Group ID: %s", group_id)
+def _authenticated_login(api_url, headers):
+    """Login of the token's user, or None (no token / app/Actions token)."""
+    if "Authorization" not in headers:
+        return None
+    try:
+        return (get_request("%s/user" % api_url, headers) or {}).get("login")
+    except GitHubAPIError:
+        # GitHub Actions' GITHUB_TOKEN cannot call /user; that is fine.
+        return None
 
-    projects = get_all_pages(
-        "%s/groups/%s/projects?include_subgroups=true" % (gitlab_url, group_id),
-        headers,
-    )
 
-    if not projects:
-        logger.warning("No projects found for group %s", group_id)
+def get_repositories(owner, api_url, headers, include_forks=False,
+                     include_archived=True):
+    """List every repository of a GitHub user or organization.
 
-    logger.info("Total projects: %d", len(projects))
+    - Organization: /orgs/{owner}/repos?type=all (private repos included when
+      the token can see them).
+    - User who owns the token: /user/repos?affiliation=owner, so private
+      repositories are included.
+    - Any other user: /users/{owner}/repos?type=owner (public only).
 
-    return projects
+    Forks are skipped unless include_forks; archived repositories are kept
+    unless include_archived is False.
+    """
+    logger.info("Fetching repositories for owner: %s", owner)
+    enc_owner = urllib.parse.quote(owner, safe="")
+
+    account = get_request("%s/users/%s" % (api_url, enc_owner), headers)
+    if (account or {}).get("type") == "Organization":
+        url = "%s/orgs/%s/repos?type=all" % (api_url, enc_owner)
+    else:
+        login = _authenticated_login(api_url, headers)
+        if login and login.lower() == owner.lower():
+            url = "%s/user/repos?affiliation=owner&visibility=all" % api_url
+        else:
+            url = "%s/users/%s/repos?type=owner" % (api_url, enc_owner)
+
+    repos = get_all_pages(url, headers)
+    total_listed = len(repos)
+    repos = [
+        r for r in repos
+        if (include_forks or not r.get("fork"))
+        and (include_archived or not r.get("archived"))
+    ]
+
+    if not repos:
+        logger.warning("No repositories found for %s", owner)
+    logger.info("Total repositories: %d (of %d listed)", len(repos),
+                total_listed)
+
+    return repos
 
 
 # -------------------------------
@@ -1120,7 +1289,7 @@ def parse_object_repo_metadata(text):
     Returns a dict with Name/Type/Reference/ParentRef (missing keys default to
     None/"") on success, or None when the text is not valid JSON / not an
     object. The caller logs and skips on None so a malformed file never aborts
-    the project.
+    the repo.
     """
     try:
         # UiPath writes `.metadata` as UTF-8 with a BOM; strip a leading BOM so
@@ -1228,7 +1397,7 @@ def match_object_repo_node(terms, name):
     return hits
 
 
-def collect_object_repo_matches(project, name, pid, repo_path, files, config,
+def collect_object_repo_matches(repo, name, pid, repo_path, files, config,
                                 headers):
     """Scan `.objects/**/.metadata` and build object-repository result records.
 
@@ -1251,16 +1420,16 @@ def collect_object_repo_matches(project, name, pid, repo_path, files, config,
     if not metadata_paths:
         return []
 
-    default_branch = project.get("default_branch", "")
+    default_branch = repo.get("default_branch", "")
 
     # Bounded-concurrency fetch of each .metadata blob (same pattern as the
     # content fetch), honoring config.max_file_threads. A per-file 404 on every
-    # ref -> None -> skip; a GitLabAPIError is logged and the project continues.
+    # ref -> None -> skip; a GitHubAPIError is logged and the repo continues.
     nodes = []
     with ThreadPoolExecutor(
             max_workers=max(1, config.max_file_threads)) as executor:
         future_to_path = {
-            executor.submit(fetch_file_text, config.gitlab_url, project,
+            executor.submit(fetch_file_text, config.api_url, repo,
                             path, headers): path
             for path in metadata_paths
         }
@@ -1268,7 +1437,7 @@ def collect_object_repo_matches(project, name, pid, repo_path, files, config,
             path = future_to_path[future]
             try:
                 text = future.result()
-            except GitLabAPIError as exc:
+            except GitHubAPIError as exc:
                 logger.warning("Skipping object-repository metadata %s in "
                                "%s: %s", path, name, exc)
                 continue
@@ -1280,7 +1449,7 @@ def collect_object_repo_matches(project, name, pid, repo_path, files, config,
                                "metadata %s in %s", path, name)
                 continue
             # Folder path = dirname of the .metadata blob, prefixed with the
-            # project's path_with_namespace like every other row.
+            # repo's full_name like every other row.
             folder = path.rsplit("/", 1)[0] if "/" in path else ""
             node["folder_path"] = (repo_path + "/" + folder
                                    if repo_path and folder
@@ -1310,7 +1479,7 @@ def collect_object_repo_matches(project, name, pid, repo_path, files, config,
                 continue
             seen.add(key)
             report = {
-                "project": name,
+                "repository": name,
                 "file_path": folder_path,
                 "score": points,
                 "default_branch": default_branch,
@@ -1323,7 +1492,7 @@ def collect_object_repo_matches(project, name, pid, repo_path, files, config,
                 }],
             }
             records.append({
-                "project": name,
+                "repository": name,
                 "score": points,
                 "file_path": folder_path,
                 "match_reason": "object-repository match: %s" % chain_display,
@@ -1342,32 +1511,28 @@ def collect_object_repo_matches(project, name, pid, repo_path, files, config,
 # -------------------------------
 # PROCESS PROJECT
 # -------------------------------
-def process_project(project, index, total, config, headers, results, lock):
-    """Scan one project's repository tree and record scored matches."""
-    name = project.get("name")
-    pid = project.get("id")
-    repo_path = project.get("path_with_namespace", "")
+def process_repository(repo, index, total, config, headers, results, lock):
+    """Scan one repository's file tree and record scored matches."""
+    name = repo.get("name")
+    pid = repo.get("id")
+    repo_path = repo.get("full_name", "")
 
-    logger.info("Processing (%d/%d): %s", index + 1, total, name)
+    logger.info("Processing (%d/%d): %s", index + 1, total, repo_path or name)
 
     try:
-        files = get_all_pages(
-            "%s/projects/%s/repository/tree?recursive=true"
-            % (config.gitlab_url, pid),
-            headers,
-        )
-    except GitLabAPIError as exc:
-        # An empty or inaccessible repo (e.g. no default branch) returns 404
-        # for its tree. Skip this single project rather than aborting the run.
-        logger.warning("Skipping project %s (id %s): %s", name, pid, exc)
+        files = get_repo_tree(config.api_url, repo, headers)
+    except GitHubAPIError as exc:
+        # An empty repository answers 409 and an inaccessible one 403/404.
+        # Skip this single repository rather than aborting the run.
+        logger.warning("Skipping repository %s: %s", repo_path or name, exc)
         return
 
     if not files:
         return
 
     if config.search_mode == "content":
-        _process_project_content(
-            project, name, pid, repo_path, files, config, headers,
+        _process_repo_content(
+            repo, name, pid, repo_path, files, config, headers,
             results, lock)
         return
 
@@ -1392,7 +1557,7 @@ def process_project(project, index, total, config, headers, results, lock):
             path_rows = _build_path_rows(reason_parts)
             with lock:
                 results.append({
-                    "project": name,
+                    "repository": name,
                     "score": _record_score(path_rows),
                     "file_path": full_path,
                     "match_reason": render_match_reason(reason_parts),
@@ -1448,12 +1613,12 @@ def _is_candidate(path):
     return base.endswith(".xaml") or base == "project.json"
 
 
-def _process_project_content(project, name, pid, repo_path, files, config,
+def _process_repo_content(repo, name, pid, repo_path, files, config,
                              headers, results, lock):
-    """Content-mode scan for one project (design S8.2, S8.5-8.7)."""
+    """Content-mode scan for one repo (design S8.2, S8.5-8.7)."""
     terms = [t.strip().lower()
              for t in config.search_input.split(",") if t.strip()]
-    default_branch = project.get("default_branch", "")
+    default_branch = repo.get("default_branch", "")
 
     def _path_only_record(path):
         """Append a path-only record (no content, no report) if path matched."""
@@ -1464,7 +1629,7 @@ def _process_project_content(project, name, pid, repo_path, files, config,
         path_rows = _build_path_rows(reason_parts)
         with lock:
             results.append({
-                "project": name,
+                "repository": name,
                 "score": _record_score(path_rows),
                 "file_path": full_path,
                 "match_reason": render_match_reason(reason_parts),
@@ -1498,12 +1663,12 @@ def _process_project_content(project, name, pid, repo_path, files, config,
 
     # Bounded-concurrency content fetch honoring config.max_file_threads.
     # Skipped when there are no .xaml/project.json candidates, but the object-
-    # repository pass below still runs so a project that has ONLY an Object
+    # repository pass below still runs so a repo that has ONLY an Object
     # Repository is not missed.
     with ThreadPoolExecutor(
             max_workers=max(1, config.max_file_threads)) as executor:
         future_to_path = {
-            executor.submit(fetch_file_text, config.gitlab_url, project,
+            executor.submit(fetch_file_text, config.api_url, repo,
                             path, headers): path
             for path in candidates
         }
@@ -1511,7 +1676,7 @@ def _process_project_content(project, name, pid, repo_path, files, config,
             path = future_to_path[future]
             try:
                 text = future.result()
-            except GitLabAPIError as exc:
+            except GitHubAPIError as exc:
                 logger.warning("Skipping file %s in %s: %s", path, name, exc)
                 _path_only_record(path)
                 continue
@@ -1560,7 +1725,7 @@ def _process_project_content(project, name, pid, repo_path, files, config,
             # Sheet 1 rows (internal tiers only decided that a match exists).
             record_score = _record_score(rows)
             report = {
-                "project": name,
+                "repository": name,
                 "file_path": full_path,
                 "score": record_score,
                 "default_branch": default_branch,
@@ -1571,7 +1736,7 @@ def _process_project_content(project, name, pid, repo_path, files, config,
 
             with lock:
                 results.append({
-                    "project": name,
+                    "repository": name,
                     "score": record_score,
                     "file_path": full_path,
                     "match_reason": match_reason,
@@ -1583,7 +1748,7 @@ def _process_project_content(project, name, pid, repo_path, files, config,
     # the candidate/exclusion path above). Scans `.objects/**/.metadata` and
     # emits object-repository rows for every matched node.
     object_repo_records = collect_object_repo_matches(
-        project, name, pid, repo_path, files, config, headers)
+        repo, name, pid, repo_path, files, config, headers)
     if object_repo_records:
         with lock:
             results.extend(object_repo_records)
@@ -1598,25 +1763,27 @@ def run_search(config):
     results = []
     lock = threading.Lock()
 
-    projects = get_projects(config.group_id, config.gitlab_url, headers)
-    total = len(projects)
+    repos = get_repositories(config.owner, config.api_url, headers,
+                             include_forks=config.include_forks,
+                             include_archived=config.include_archived)
+    total = len(repos)
 
     with ThreadPoolExecutor(
             max_workers=max(1, config.max_threads)) as executor:
         futures = [
-            executor.submit(process_project, project, i, total,
+            executor.submit(process_repository, repo, i, total,
                             config, headers, results, lock)
-            for i, project in enumerate(projects)
+            for i, repo in enumerate(repos)
         ]
         for future in futures:
-            # process_project handles per-project API errors internally, so a
+            # process_repository handles per-repo API errors internally, so a
             # worker should not normally raise. Guard anyway: an unexpected
-            # per-project failure is logged and skipped so it cannot abort the
+            # per-repo failure is logged and skipped so it cannot abort the
             # whole scan and discard results already collected.
             try:
                 future.result()
-            except GitLabAPIError as exc:
-                logger.warning("Skipping project after API error: %s", exc)
+            except GitHubAPIError as exc:
+                logger.warning("Skipping repo after API error: %s", exc)
 
     results.sort(key=lambda x: x["score"], reverse=True)
 
@@ -1679,11 +1846,11 @@ _SHEET1_NAME = "Xaml Results"
 _SHEET2_NAME = "object Repo Results"
 _SHEET3_NAME = "Results Guide"
 _SHEET1_HEADER = [
-    "Project", "Score", "File Path", "Match Reason",
+    "Repository", "Score", "File Path", "Match Reason",
     "Match Type", "Matched Term", "Matched Context",
 ]
 _SHEET2_HEADER = [
-    "Project", "Matched Term", "Object Chain",
+    "Repository", "Matched Term", "Object Chain",
     "Node Name", "Node Type",
 ]
 # Index of the numeric Score column in each header (written as a number cell).
@@ -1805,32 +1972,19 @@ def _xlsx_workbook_xml(sheet_names):
         '</workbook>' % sheets)
 
 
-def write_xlsx(results, output_file, search_terms=None):
-    """Write results to a three-sheet .xlsx workbook (stdlib only).
+def _build_sheet_rows(results):
+    """Split result records into sorted Sheet 1 rows and Sheet 2 rows.
 
-    Sheet 1 Score is the static score of each row's Match Type (not a file
-    total) and its rows are sorted by Score desc, then Project, File Path,
-    Matched Term (case-insensitive). Sheet 3 'Results Guide' lists the search
-    terms used (search_terms, optional) and the static score table.
-
-    Sheet 1 'Xaml Results' carries every row whose match_type is NOT
-    'object-repository' (columns: Project, Score, File Path, Match Reason,
-    Match Type, Matched Term, Matched Context). Sheet 2 'object Repo Results'
-    carries only object-repository rows (columns: Project, Matched Term,
-    Object Chain, Node Name, Node Type). All sheets are ALWAYS created with
-    their header row, even when a sheet has no data rows (path mode leaves
-    Sheet 2 header-only). Score is written as a numeric cell; all other cells
-    are inline strings. Returns the output path, or None (logging only) when
-    there are no results to write (mirrors the old write_csv contract).
+    Sheet 1 rows: [Repository, Score, File Path, Match Reason, Match Type,
+    Matched Term, Matched Context], sorted by Score desc, then Repository,
+    File Path, Matched Term (case-insensitive). Sheet 2 rows (object
+    repository): [Repository, Matched Term, Object Chain, Node Name,
+    Node Type], in results order.
     """
-    if not results:
-        logger.info("No results to write")
-        return None
-
     sheet1_rows = []
     sheet2_rows = []
     for r in results:
-        project = r.get("project", "")
+        repo = r.get("repository", "")
         file_path = r.get("file_path", "")
         match_reason = r.get("match_reason", "")
         for row in r.get("rows", []):
@@ -1841,7 +1995,7 @@ def write_xlsx(results, output_file, search_terms=None):
                     # Fall back to the last chain element if not threaded.
                     node_name = chain.split("->")[-1]
                 sheet2_rows.append([
-                    project,
+                    repo,
                     row.get("matched_term", ""),
                     chain,
                     node_name or "",
@@ -1849,7 +2003,7 @@ def write_xlsx(results, output_file, search_terms=None):
                 ])
             else:
                 sheet1_rows.append([
-                    project,
+                    repo,
                     static_score(row.get("match_type")),
                     file_path,
                     # Prefer the row's own reason so Match Reason always agrees
@@ -1861,10 +2015,37 @@ def write_xlsx(results, output_file, search_terms=None):
                     row.get("matched_context", ""),
                 ])
 
-    # Sheet 1 only: Score desc, then Project, File Path, Matched Term
+    # Sheet 1 only: Score desc, then Repository, File Path, Matched Term
     # (case-insensitive). Sheet 2 keeps its insertion (results) order.
     sheet1_rows.sort(key=lambda x: (-x[1], str(x[0]).lower(),
                                     str(x[2]).lower(), str(x[5]).lower()))
+
+    return sheet1_rows, sheet2_rows
+
+
+def write_xlsx(results, output_file, search_terms=None):
+    """Write results to a three-sheet .xlsx workbook (stdlib only).
+
+    Sheet 1 Score is the static score of each row's Match Type (not a file
+    total) and its rows are sorted by Score desc, then Repository, File Path,
+    Matched Term (case-insensitive). Sheet 3 'Results Guide' lists the search
+    terms used (search_terms, optional) and the static score table.
+
+    Sheet 1 'Xaml Results' carries every row whose match_type is NOT
+    'object-repository' (columns: Repository, Score, File Path, Match Reason,
+    Match Type, Matched Term, Matched Context). Sheet 2 'object Repo Results'
+    carries only object-repository rows (columns: Repository, Matched Term,
+    Object Chain, Node Name, Node Type). All sheets are ALWAYS created with
+    their header row, even when a sheet has no data rows (path mode leaves
+    Sheet 2 header-only). Score is written as a numeric cell; all other cells
+    are inline strings. Returns the output path, or None (logging only) when
+    there are no results to write (mirrors the old write_csv contract).
+    """
+    if not results:
+        logger.info("No results to write")
+        return None
+
+    sheet1_rows, sheet2_rows = _build_sheet_rows(results)
 
     sheet1_xml = _xlsx_sheet_xml(_SHEET1_HEADER, sheet1_rows,
                                  _SHEET1_SCORE_COL)
@@ -1889,6 +2070,79 @@ def write_xlsx(results, output_file, search_terms=None):
 
 
 # -------------------------------
+# GITHUB ACTIONS JOB SUMMARY
+# -------------------------------
+def _md_cell(value):
+    """Make a value safe for one Markdown table cell."""
+    text = str(value).replace("\\", "\\\\").replace("|", "\\|")
+    return " ".join(text.split())
+
+
+def write_step_summary(results, summary_path, owner="", search_terms=None,
+                       max_rows=25):
+    """Append a Markdown summary of the results to summary_path.
+
+    Used in GitHub Actions, where GITHUB_STEP_SUMMARY names a file whose
+    Markdown is shown on the workflow run page. Lists the counts and the top
+    max_rows Sheet 1 rows plus the top object-repository rows. Returns
+    summary_path, or None when summary_path is empty.
+    """
+    if not summary_path:
+        return None
+    sheet1_rows, sheet2_rows = _build_sheet_rows(results or [])
+    files = {(r.get("repository"), r.get("file_path"))
+             for r in results or []
+             if any(row.get("match_type") != "object-repository"
+                    for row in r.get("rows", []))}
+
+    lines = ["## GitHub UiPath Search results", ""]
+    lines.append("- **Owner:** `%s`" % _md_cell(owner))
+    lines.append("- **Search terms:** %s"
+                 % _md_cell(_format_search_terms(search_terms) or "-"))
+    lines.append("- **Matching files:** %d (%d rows)"
+                 % (len(files), len(sheet1_rows)))
+    lines.append("- **Object Repository matches:** %d" % len(sheet2_rows))
+    lines.append("")
+
+    if sheet1_rows:
+        shown = sheet1_rows[:max_rows]
+        lines.append("### Top file matches")
+        lines.append("")
+        lines.append("| Repository | Score | File Path | Match Type | "
+                     "Matched Term | Matched Context |")
+        lines.append("| --- | ---: | --- | --- | --- | --- |")
+        for row in shown:
+            repo, score, path, _, mtype, term, ctx = row
+            lines.append("| %s | %s | `%s` | %s | %s | %s |" % tuple(
+                _md_cell(v) for v in (repo, score, path, mtype, term, ctx)))
+        if len(sheet1_rows) > len(shown):
+            lines.append("")
+            lines.append("_Showing %d of %d rows; download the workbook "
+                         "artifact for all of them._"
+                         % (len(shown), len(sheet1_rows)))
+        lines.append("")
+
+    if sheet2_rows:
+        shown = sheet2_rows[:max_rows]
+        lines.append("### Object Repository matches")
+        lines.append("")
+        lines.append("| Repository | Matched Term | Object Chain | Node Type |")
+        lines.append("| --- | --- | --- | --- |")
+        for repo, term, chain, _, node_type in shown:
+            lines.append("| %s | %s | %s | %s |" % tuple(
+                _md_cell(v) for v in (repo, term, chain, node_type)))
+        lines.append("")
+
+    if not sheet1_rows and not sheet2_rows:
+        lines.append("No matches found.")
+        lines.append("")
+
+    with open(summary_path, "a", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
+    return summary_path
+
+
+# -------------------------------
 # LOGGING
 # -------------------------------
 def configure_logging(level=None):
@@ -1908,7 +2162,7 @@ def configure_logging(level=None):
 def main():
     """Entry point: configure logging, load config, search, write XLSX."""
     configure_logging()
-    logger.info("GitLab Intelligent Search starting")
+    logger.info("GitHub UiPath Search starting")
 
     try:
         config = load_config()
@@ -1918,8 +2172,8 @@ def main():
 
     try:
         results = run_search(config)
-    except GitLabAPIError as exc:
-        logger.error("GitLab API error: %s", exc)
+    except GitHubAPIError as exc:
+        logger.error("GitHub API error: %s", exc)
         return 1
 
     logger.info("Total matches: %d", len(results))
@@ -1931,6 +2185,11 @@ def main():
     # Reuse the same already-sorted results list; path mode writes no JSON.
     report_objs = [r["report"] for r in results if r.get("report") is not None]
     write_json(report_objs, json_path_for(config.output_file))
+
+    # In GitHub Actions, also show the top matches on the run page.
+    write_step_summary(results, os.environ.get("GITHUB_STEP_SUMMARY", ""),
+                       owner=config.owner,
+                       search_terms=config.search_input_raw)
 
     logger.info("Completed")
 

@@ -2,26 +2,26 @@
 #
 # Created By: Prabu Munuswamy
 #
-"""Unit tests for gitlab_search.
+"""Unit tests for github_search.
 
 Hermetic: no real network calls are made. The module's API helpers
-(get_all_pages / get_projects) are replaced with stubs that return canned data
-or raise GitLabAPIError.
+(get_repo_tree / get_repositories) are replaced with stubs that return canned data
+or raise GitHubAPIError.
 """
 
 import threading
 import unittest
 
-import gitlab_search
-from gitlab_search import Config, ConfigError, GitLabAPIError
+import github_search
+from github_search import Config, ConfigError, GitHubAPIError
 
 
 def _config(**overrides):
     """Build a Config with sensible test defaults, overridable per test."""
     params = dict(
-        gitlab_url="http://example/api/v4",
+        api_url="https://api.example",
         token="x",
-        group_id="166274",
+        owner="acme",
         search_input="reconciler",
         max_threads=2,
         output_file=None,
@@ -35,12 +35,12 @@ class SmartMatchScoreTests(unittest.TestCase):
 
     def test_exact_match_scores_ten(self):
         self.assertEqual(
-            gitlab_search.smart_match_score("reconciler", "reconciler"), 10)
+            github_search.smart_match_score("reconciler", "reconciler"), 10)
 
     def test_substring_match_scores_five(self):
         # "reconciler" is a whole token after splitting on '_' and '.'.
         self.assertEqual(
-            gitlab_search.smart_match_score(
+            github_search.smart_match_score(
                 "reconciler", "src/reconciler_util.py"),
             5,
         )
@@ -49,8 +49,8 @@ class SmartMatchScoreTests(unittest.TestCase):
         # AC-1: "crm" is only an interior substring of the opaque hash token,
         # and the path lives under excluded dot-folders -> 0.
         self.assertEqual(
-            gitlab_search.smart_match_score(
-                "crm", "grp/proj/.objects/0NClc_z0fd0yUt3ZCrmHDqQ"),
+            github_search.smart_match_score(
+                "crm", "acme/proj/.objects/0NClc_z0fd0yUt3ZCrmHDqQ"),
             0,
         )
 
@@ -58,47 +58,47 @@ class SmartMatchScoreTests(unittest.TestCase):
         # Even outside an excluded folder, the hash tokenizes to opaque tokens
         # so "crm" is not a whole token / prefix / suffix -> 0.
         self.assertEqual(
-            gitlab_search.smart_match_score(
-                "crm", "grp/proj/data/0NClc_z0fd0yUt3ZCrmHDqQ"),
+            github_search.smart_match_score(
+                "crm", "acme/proj/data/0NClc_z0fd0yUt3ZCrmHDqQ"),
             0,
         )
 
     def test_crm_whole_token_scores_five(self):
-        score, parts = gitlab_search.smart_match(
-            "crm", "grp/proj/01 Navigate To Open CRMDesk.xaml")
+        score, parts = github_search.smart_match(
+            "crm", "acme/proj/01 Navigate To Open CRMDesk.xaml")
         self.assertEqual(score, 5)
-        reason = gitlab_search.render_match_reason(parts)
+        reason = github_search.render_match_reason(parts)
         self.assertIn("matched token 'CRM'", reason)
 
     def test_crm_whole_segment_scores_ten(self):
         self.assertEqual(
-            gitlab_search.smart_match_score("crm", "grp/proj/CRM"), 10)
+            github_search.smart_match_score("crm", "acme/proj/CRM"), 10)
 
     def test_prefix_of_token_scores_two(self):
         self.assertEqual(
-            gitlab_search.smart_match_score("nav", "grp/proj/Navigate"), 2)
+            github_search.smart_match_score("nav", "acme/proj/Navigate"), 2)
 
 
 class MultiWordMatchTests(unittest.TestCase):
 
     def test_consecutive_tokens_positive(self):
         self.assertEqual(
-            gitlab_search.smart_match_score(
-                "business partner", "grp/proj/Business_Partner_Search"),
+            github_search.smart_match_score(
+                "business partner", "acme/proj/Business_Partner_Search"),
             5,
         )
 
     def test_whole_segment_positive(self):
         self.assertEqual(
-            gitlab_search.smart_match_score(
-                "business partner", "grp/proj/Business Partner"),
+            github_search.smart_match_score(
+                "business partner", "acme/proj/Business Partner"),
             10,
         )
 
     def test_order_mismatch_negative(self):
         self.assertEqual(
-            gitlab_search.smart_match_score(
-                "business partner", "grp/proj/PartnerBusinessList"),
+            github_search.smart_match_score(
+                "business partner", "acme/proj/PartnerBusinessList"),
             0,
         )
 
@@ -117,27 +117,27 @@ class TokenizeSegmentTests(unittest.TestCase):
         ]
         for segment, expected in cases:
             self.assertEqual(
-                gitlab_search.tokenize_segment(segment), expected,
+                github_search.tokenize_segment(segment), expected,
                 "tokenize_segment(%r)" % segment)
 
     def test_segment_path_drops_empty(self):
         self.assertEqual(
-            gitlab_search.segment_path("/a//b/c/"), ["a", "b", "c"])
+            github_search.segment_path("/a//b/c/"), ["a", "b", "c"])
 
 
 class ExclusionTests(unittest.TestCase):
 
     def test_default_dot_folder_excluded(self):
         self.assertEqual(
-            gitlab_search.smart_match_score(
-                "objects", "grp/proj/.objects/reconciler"),
+            github_search.smart_match_score(
+                "objects", "acme/proj/.objects/reconciler"),
             0,
         )
 
     def test_empty_exclude_paths_disables_exclusion(self):
         # With exclusion disabled, the same segment can score again.
-        score, _ = gitlab_search._smart_match(
-            "reconciler", "grp/proj/.objects/reconciler",
+        score, _ = github_search._smart_match(
+            "reconciler", "acme/proj/.objects/reconciler",
             exclude_names=set(), exclude_dotfolders=False)
         self.assertEqual(score, 10)
 
@@ -146,8 +146,8 @@ class LoadConfigTests(unittest.TestCase):
 
     def _env(self, **extra):
         env = {
-            "GITLAB_TOKEN": "tok",
-            "GROUP_ID": "166274",
+            "GITHUB_TOKEN": "tok",
+            "GITHUB_OWNER": "acme",
             "SEARCH_TERMS": "reconciler",
         }
         env.update(extra)
@@ -155,29 +155,29 @@ class LoadConfigTests(unittest.TestCase):
 
     def test_search_mode_is_always_content(self):
         # The tool is fixed to content mode; SEARCH_MODE is ignored entirely.
-        cfg = gitlab_search.load_config(env=self._env(), is_tty=False)
+        cfg = github_search.load_config(env=self._env(), is_tty=False)
         self.assertEqual(cfg.search_mode, "content")
 
     def test_search_mode_env_var_is_ignored(self):
         # Even a bogus SEARCH_MODE is ignored rather than raising.
-        cfg = gitlab_search.load_config(
+        cfg = github_search.load_config(
             env=self._env(SEARCH_MODE="bogus"), is_tty=False)
         self.assertEqual(cfg.search_mode, "content")
 
     def test_exclude_paths_unset_uses_defaults(self):
-        cfg = gitlab_search.load_config(env=self._env(), is_tty=False)
+        cfg = github_search.load_config(env=self._env(), is_tty=False)
         self.assertEqual(cfg.search_mode, "content")
         self.assertTrue(cfg.exclude_dotfolders)
         self.assertIn("objects", cfg.exclude_names)
 
     def test_exclude_paths_empty_disables(self):
-        cfg = gitlab_search.load_config(
+        cfg = github_search.load_config(
             env=self._env(EXCLUDE_PATHS=""), is_tty=False)
         self.assertEqual(cfg.exclude_names, set())
         self.assertFalse(cfg.exclude_dotfolders)
 
     def test_exclude_paths_list_replaces(self):
-        cfg = gitlab_search.load_config(
+        cfg = github_search.load_config(
             env=self._env(EXCLUDE_PATHS=".objects, node_modules"),
             is_tty=False)
         self.assertEqual(cfg.exclude_names, {"objects", "node_modules"})
@@ -186,55 +186,55 @@ class LoadConfigTests(unittest.TestCase):
     def test_output_file_extension_normalized_to_xlsx(self):
         # A .csv OUTPUT_FILE becomes .xlsx; an extension-less name gains .xlsx;
         # an explicit .xlsx is preserved; and the unset default ends .xlsx.
-        cfg = gitlab_search.load_config(
+        cfg = github_search.load_config(
             env=self._env(OUTPUT_FILE="results.csv"), is_tty=False)
         self.assertTrue(cfg.output_file.endswith(".xlsx"))
         self.assertEqual(cfg.output_file, "results.xlsx")
 
-        cfg = gitlab_search.load_config(
+        cfg = github_search.load_config(
             env=self._env(OUTPUT_FILE="out"), is_tty=False)
         self.assertEqual(cfg.output_file, "out.xlsx")
 
-        cfg = gitlab_search.load_config(
+        cfg = github_search.load_config(
             env=self._env(OUTPUT_FILE="report.xlsx"), is_tty=False)
         self.assertEqual(cfg.output_file, "report.xlsx")
 
-        cfg = gitlab_search.load_config(env=self._env(), is_tty=False)
+        cfg = github_search.load_config(env=self._env(), is_tty=False)
         self.assertTrue(cfg.output_file.endswith(".xlsx"))
 
     def test_max_file_threads_default(self):
         # Unset MAX_FILE_THREADS -> DEFAULT_MAX_FILE_THREADS (4).
-        cfg = gitlab_search.load_config(env=self._env(), is_tty=False)
+        cfg = github_search.load_config(env=self._env(), is_tty=False)
         self.assertEqual(cfg.max_file_threads,
-                         gitlab_search.DEFAULT_MAX_FILE_THREADS)
+                         github_search.DEFAULT_MAX_FILE_THREADS)
         self.assertEqual(cfg.max_file_threads, 4)
 
     def test_max_file_threads_valid(self):
-        cfg = gitlab_search.load_config(
+        cfg = github_search.load_config(
             env=self._env(MAX_FILE_THREADS="8"), is_tty=False)
         self.assertEqual(cfg.max_file_threads, 8)
 
     def test_max_file_threads_non_positive_falls_back(self):
         for bad in ("0", "-3"):
-            cfg = gitlab_search.load_config(
+            cfg = github_search.load_config(
                 env=self._env(MAX_FILE_THREADS=bad), is_tty=False)
             self.assertEqual(cfg.max_file_threads, 4)
 
     def test_max_file_threads_non_integer_falls_back(self):
-        cfg = gitlab_search.load_config(
+        cfg = github_search.load_config(
             env=self._env(MAX_FILE_THREADS="abc"), is_tty=False)
         self.assertEqual(cfg.max_file_threads, 4)
 
     def test_max_threads_and_file_threads_independent(self):
         # Setting one knob does not change the other.
-        cfg = gitlab_search.load_config(
+        cfg = github_search.load_config(
             env=self._env(MAX_THREADS="9"), is_tty=False)
         self.assertEqual(cfg.max_threads, 9)
         self.assertEqual(cfg.max_file_threads, 4)
 
-        cfg = gitlab_search.load_config(
+        cfg = github_search.load_config(
             env=self._env(MAX_FILE_THREADS="7"), is_tty=False)
-        self.assertEqual(cfg.max_threads, gitlab_search.DEFAULT_MAX_THREADS)
+        self.assertEqual(cfg.max_threads, github_search.DEFAULT_MAX_THREADS)
         self.assertEqual(cfg.max_file_threads, 7)
 
 
@@ -244,15 +244,15 @@ class ConfigDefaultsTests(unittest.TestCase):
         # A Config built the way the _config helper builds it (no
         # max_file_threads) still works and defaults to 4.
         cfg = Config(
-            gitlab_url="http://example/api/v4",
+            api_url="https://api.example",
             token="x",
-            group_id="166274",
+            owner="acme",
             search_input="reconciler",
             max_threads=2,
             output_file=None,
         )
         self.assertEqual(cfg.max_file_threads,
-                         gitlab_search.DEFAULT_MAX_FILE_THREADS)
+                         github_search.DEFAULT_MAX_FILE_THREADS)
         self.assertEqual(cfg.max_file_threads, 4)
 
     def test_config_positional_signature_intact(self):
@@ -265,22 +265,22 @@ class ConfigDefaultsTests(unittest.TestCase):
 
 class ExecutorWiringTests(unittest.TestCase):
     """Capture the max_workers passed to each ThreadPoolExecutor site while
-    driving process_project in content mode with stubbed tree + fetch, to
+    driving process_repository in content mode with stubbed tree + fetch, to
     prove level-1 uses max_threads and levels 2/3 use max_file_threads."""
 
     def setUp(self):
-        self._orig_executor = gitlab_search.ThreadPoolExecutor
-        self._orig_get_all_pages = gitlab_search.get_all_pages
-        self._orig_fetch = gitlab_search.fetch_file_text
+        self._orig_executor = github_search.ThreadPoolExecutor
+        self._orig_get_repo_tree = github_search.get_repo_tree
+        self._orig_fetch = github_search.fetch_file_text
         self.results = []
         self.lock = threading.Lock()
 
     def tearDown(self):
-        gitlab_search.ThreadPoolExecutor = self._orig_executor
-        gitlab_search.get_all_pages = self._orig_get_all_pages
-        gitlab_search.fetch_file_text = self._orig_fetch
+        github_search.ThreadPoolExecutor = self._orig_executor
+        github_search.get_repo_tree = self._orig_get_repo_tree
+        github_search.fetch_file_text = self._orig_fetch
 
-    def test_per_project_executors_use_max_file_threads(self):
+    def test_per_repository_executors_use_max_file_threads(self):
         captured = []
         orig = self._orig_executor
 
@@ -288,38 +288,39 @@ class ExecutorWiringTests(unittest.TestCase):
             captured.append(kwargs.get("max_workers"))
             return orig(*args, **kwargs)
 
-        gitlab_search.ThreadPoolExecutor = capturing_executor
+        github_search.ThreadPoolExecutor = capturing_executor
 
-        def fake_tree(url, headers):
+        def fake_tree(api_url, repo, headers):
+            url = repo.get("full_name", "")
             return [
                 {"type": "blob", "path": "Main.xaml"},
                 {"type": "blob",
                  "path": ".objects/AcmeHomeScreen/BusinessPartner.metadata"},
             ]
 
-        gitlab_search.get_all_pages = fake_tree
+        github_search.get_repo_tree = fake_tree
 
-        def fake_fetch(base_url, project, path, headers):
-            # Return minimal content so both per-project passes execute.
+        def fake_fetch(base_url, repo, path, headers):
+            # Return minimal content so both per-repo passes execute.
             return "<Activity>btn_Cancel</Activity>"
 
-        gitlab_search.fetch_file_text = fake_fetch
+        github_search.fetch_file_text = fake_fetch
 
         cfg = _config(search_input="cancel", search_mode="content",
                       max_threads=2, max_file_threads=3)
-        project = {"name": "Repo", "id": 1,
-                   "path_with_namespace": "grp/Repo",
+        repo = {"name": "Repo", "id": 1,
+                   "full_name": "acme/Repo",
                    "default_branch": "main"}
 
-        gitlab_search.process_project(
-            project, 0, 1, cfg, {"PRIVATE-TOKEN": "x"},
+        github_search.process_repository(
+            repo, 0, 1, cfg, {"Authorization": "Bearer x"},
             self.results, self.lock,
         )
 
-        # process_project is invoked directly (not via the level-1 executor),
-        # so every ThreadPoolExecutor created here is a per-project site and
+        # process_repository is invoked directly (not via the level-1 executor),
+        # so every ThreadPoolExecutor created here is a per-repo site and
         # must use max_file_threads (3), not max_threads (2).
-        self.assertTrue(captured, "expected per-project executors to run")
+        self.assertTrue(captured, "expected per-repo executors to run")
         for workers in captured:
             self.assertEqual(workers, 3)
 
@@ -331,74 +332,76 @@ class ExecutorWiringTests(unittest.TestCase):
             captured.append(kwargs.get("max_workers"))
             return orig(*args, **kwargs)
 
-        gitlab_search.ThreadPoolExecutor = capturing_executor
+        github_search.ThreadPoolExecutor = capturing_executor
 
-        def no_projects(group_id, gitlab_url, headers):
+        def no_projects(owner, api_url, headers, **kwargs):
             return []
 
-        orig_get_projects = gitlab_search.get_projects
-        gitlab_search.get_projects = no_projects
+        orig_get_repositories = github_search.get_repositories
+        github_search.get_repositories = no_projects
         self.addCleanup(
-            lambda: setattr(gitlab_search, "get_projects", orig_get_projects))
+            lambda: setattr(github_search, "get_repositories", orig_get_repositories))
 
         cfg = _config(max_threads=6, max_file_threads=3)
-        gitlab_search.run_search(cfg)
+        github_search.run_search(cfg)
 
-        # With no projects, only the level-1 executor is created, and it must
+        # With no repos, only the level-1 executor is created, and it must
         # use max_threads (6).
         self.assertEqual(captured, [6])
 
 
-class ProcessProjectTests(unittest.TestCase):
+class ProcessRepositoryTests(unittest.TestCase):
 
     def setUp(self):
-        self._orig_get_all_pages = gitlab_search.get_all_pages
+        self._orig_get_repo_tree = github_search.get_repo_tree
         self.results = []
         self.lock = threading.Lock()
 
     def tearDown(self):
-        gitlab_search.get_all_pages = self._orig_get_all_pages
+        github_search.get_repo_tree = self._orig_get_repo_tree
 
     def test_tree_fetch_error_is_skipped(self):
-        def boom(url, headers):
-            raise GitLabAPIError("Resource not found (HTTP 404) for %s" % url)
+        def boom(api_url, repo, headers):
+            url = repo.get("full_name", "")
+            raise GitHubAPIError("Resource not found (HTTP 404) for %s" % url)
 
-        gitlab_search.get_all_pages = boom
+        github_search.get_repo_tree = boom
 
-        project = {"name": "EmptyRepo", "id": 231256,
-                   "path_with_namespace": "grp/EmptyRepo"}
+        repo = {"name": "EmptyRepo", "id": 231256,
+                   "full_name": "acme/EmptyRepo"}
 
-        # Must not raise and must not append any results for the project.
-        gitlab_search.process_project(
-            project, 0, 1, _config(), {"PRIVATE-TOKEN": "x"},
+        # Must not raise and must not append any results for the repo.
+        github_search.process_repository(
+            repo, 0, 1, _config(), {"Authorization": "Bearer x"},
             self.results, self.lock,
         )
 
         self.assertEqual(self.results, [])
 
     def test_matching_blob_is_recorded(self):
-        def fake_tree(url, headers):
+        def fake_tree(api_url, repo, headers):
+            url = repo.get("full_name", "")
             return [
                 # Exact path match -> +10.
                 {"type": "blob", "path": "reconciler"},
                 {"type": "tree", "path": "docs"},
             ]
 
-        gitlab_search.get_all_pages = fake_tree
+        github_search.get_repo_tree = fake_tree
 
-        project = {"name": "GoodRepo", "id": 100,
-                   "path_with_namespace": "grp/GoodRepo"}
+        repo = {"name": "GoodRepo", "id": 100,
+                   "full_name": "acme/GoodRepo"}
 
-        gitlab_search.process_project(
-            project, 0, 1, _config(), {"PRIVATE-TOKEN": "x"},
+        github_search.process_repository(
+            repo, 0, 1, _config(), {"Authorization": "Bearer x"},
             self.results, self.lock,
         )
 
         self.assertEqual(len(self.results), 1)
         entry = self.results[0]
-        self.assertEqual(entry["project"], "GoodRepo")
+        self.assertEqual(entry["repository"], "GoodRepo")
         self.assertEqual(entry["score"], 2)  # static path score
-        self.assertEqual(entry["file_path"], "grp/GoodRepo/reconciler")
+        self.assertEqual(entry["file_path"], "acme/GoodRepo/reconciler")
         self.assertEqual(len(entry["rows"]), 1)
         self.assertEqual(entry["rows"][0]["match_type"], "path")
         self.assertEqual(entry["rows"][0]["matched_term"], "reconciler")
@@ -411,7 +414,8 @@ class ProcessProjectTests(unittest.TestCase):
         # The .xaml matches on its CRMDesk folder; the auto-generated
         # .xaml.json / .xaml.svg sidecars must NOT produce duplicate rows,
         # but a genuine data .json is unaffected.
-        def fake_tree(url, headers):
+        def fake_tree(api_url, repo, headers):
+            url = repo.get("full_name", "")
             return [
                 {"type": "blob", "path": "CRMDesk/TA_SelectTabCRMDesk.xaml"},
                 {"type": "blob", "path": "CRMDesk/TA_SelectTabCRMDesk.xaml.json"},
@@ -419,61 +423,62 @@ class ProcessProjectTests(unittest.TestCase):
                 {"type": "blob", "path": "CRMDesk/CRM_Sheet.json"},
             ]
 
-        gitlab_search.get_all_pages = fake_tree
+        github_search.get_repo_tree = fake_tree
 
-        project = {"name": "Lib", "id": 101,
-                   "path_with_namespace": "grp/Lib"}
+        repo = {"name": "Lib", "id": 101,
+                   "full_name": "acme/Lib"}
 
-        gitlab_search.process_project(
-            project, 0, 1, _config(search_input="crm"),
-            {"PRIVATE-TOKEN": "x"}, self.results, self.lock,
+        github_search.process_repository(
+            repo, 0, 1, _config(search_input="crm"),
+            {"Authorization": "Bearer x"}, self.results, self.lock,
         )
 
         paths = sorted(e["file_path"] for e in self.results)
         self.assertEqual(paths, [
-            "grp/Lib/CRMDesk/CRM_Sheet.json",
-            "grp/Lib/CRMDesk/TA_SelectTabCRMDesk.xaml",
+            "acme/Lib/CRMDesk/CRM_Sheet.json",
+            "acme/Lib/CRMDesk/TA_SelectTabCRMDesk.xaml",
         ])
 
 
 class RunSearchTests(unittest.TestCase):
 
     def setUp(self):
-        self._orig_get_projects = gitlab_search.get_projects
-        self._orig_get_all_pages = gitlab_search.get_all_pages
+        self._orig_get_repositories = github_search.get_repositories
+        self._orig_get_repo_tree = github_search.get_repo_tree
 
     def tearDown(self):
-        gitlab_search.get_projects = self._orig_get_projects
-        gitlab_search.get_all_pages = self._orig_get_all_pages
+        github_search.get_repositories = self._orig_get_repositories
+        github_search.get_repo_tree = self._orig_get_repo_tree
 
-    def test_one_bad_project_does_not_lose_results(self):
-        projects = [
+    def test_one_bad_repository_does_not_lose_results(self):
+        repos = [
             {"name": "EmptyRepo", "id": 231256,
-             "path_with_namespace": "grp/EmptyRepo"},
+             "full_name": "acme/EmptyRepo"},
             {"name": "GoodRepo", "id": 100,
-             "path_with_namespace": "grp/GoodRepo"},
+             "full_name": "acme/GoodRepo"},
         ]
 
-        def fake_get_projects(group_id, gitlab_url, headers):
-            return projects
+        def fake_get_repositories(owner, api_url, headers, **kwargs):
+            return repos
 
-        def fake_get_all_pages(url, headers):
-            if "/projects/231256/" in url:
-                raise GitLabAPIError(
+        def fake_get_repo_tree(api_url, repo, headers):
+            url = repo.get("full_name", "")
+            if repo["id"] == 231256:
+                raise GitHubAPIError(
                     "Resource not found (HTTP 404) for %s" % url)
-            if "/projects/100/" in url:
+            if repo["id"] == 100:
                 return [{"type": "blob", "path": "reconciler"}]
             raise AssertionError("unexpected url: %s" % url)
 
-        gitlab_search.get_projects = fake_get_projects
-        gitlab_search.get_all_pages = fake_get_all_pages
+        github_search.get_repositories = fake_get_repositories
+        github_search.get_repo_tree = fake_get_repo_tree
 
-        config = _config(group_id="166274")
+        config = _config(owner="acme")
 
-        results = gitlab_search.run_search(config)
+        results = github_search.run_search(config)
 
         self.assertEqual(len(results), 1)
-        self.assertEqual(results[0]["project"], "GoodRepo")
+        self.assertEqual(results[0]["repository"], "GoodRepo")
         self.assertEqual(results[0]["score"], 2)  # static path score
 
 
@@ -487,7 +492,7 @@ import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
 
-from gitlab_search import _NOT_FOUND
+from github_search import _NOT_FOUND
 
 # SpreadsheetML main namespace, stripped when reading sheet/workbook XML.
 _SSML_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
@@ -546,28 +551,28 @@ class GetRawFileTests(unittest.TestCase):
     """get_raw_file 200/404 via a stubbed _do_get (design S8.3)."""
 
     def setUp(self):
-        self._orig_do_get = gitlab_search._do_get
+        self._orig_do_get = github_search._do_get
 
     def tearDown(self):
-        gitlab_search._do_get = self._orig_do_get
+        github_search._do_get = self._orig_do_get
 
     def test_200_returns_decoded_text(self):
-        gitlab_search._do_get = lambda url, headers: (200, b"hello world")
-        text = gitlab_search.get_raw_file(
-            "http://x/api/v4", 1, "a/b.xaml", "main", {})
+        github_search._do_get = lambda url, headers: (200, b"hello world", {})
+        text = github_search.get_raw_file(
+            "https://api.example", "acme/bots", "a/b.xaml", "main", {})
         self.assertEqual(text, "hello world")
 
     def test_200_empty_body_is_not_not_found(self):
-        gitlab_search._do_get = lambda url, headers: (200, b"")
-        text = gitlab_search.get_raw_file(
-            "http://x/api/v4", 1, "a/b.xaml", "main", {})
+        github_search._do_get = lambda url, headers: (200, b"", {})
+        text = github_search.get_raw_file(
+            "https://api.example", "acme/bots", "a/b.xaml", "main", {})
         self.assertEqual(text, "")
         self.assertIsNot(text, _NOT_FOUND)
 
     def test_404_returns_sentinel(self):
-        gitlab_search._do_get = lambda url, headers: (404, b"")
-        result = gitlab_search.get_raw_file(
-            "http://x/api/v4", 1, "a/b.xaml", "main", {})
+        github_search._do_get = lambda url, headers: (404, b"", {})
+        result = github_search.get_raw_file(
+            "https://api.example", "acme/bots", "a/b.xaml", "main", {})
         self.assertIs(result, _NOT_FOUND)
 
     def test_path_is_url_encoded(self):
@@ -575,37 +580,43 @@ class GetRawFileTests(unittest.TestCase):
 
         def fake(url, headers):
             captured["url"] = url
-            return (200, b"ok")
+            captured["accept"] = headers.get("Accept")
+            return (200, b"ok", {})
 
-        gitlab_search._do_get = fake
-        gitlab_search.get_raw_file(
-            "http://x/api/v4", 7, "Business Partner/01_Search.xaml", "main", {})
-        self.assertIn(
-            "Business%20Partner%2F01_Search.xaml", captured["url"])
-        self.assertIn("/projects/7/repository/files/", captured["url"])
-        self.assertIn("/raw?ref=main", captured["url"])
+        github_search._do_get = fake
+        github_search.get_raw_file(
+            "https://api.example", "acme/bots",
+            "Business Partner/01_Search.xaml", "main",
+            {"Accept": "application/vnd.github+json"})
+        self.assertEqual(
+            captured["url"],
+            "https://api.example/repos/acme/bots/contents/"
+            "Business%20Partner/01_Search.xaml?ref=main")
+        # The raw media type returns file bytes instead of base64 JSON.
+        self.assertEqual(captured["accept"],
+                         "application/vnd.github.raw+json")
 
 
 class FetchFileTextTests(unittest.TestCase):
     """fetch_file_text de-duplicated ref fallback order (design S8.4)."""
 
     def setUp(self):
-        self._orig = gitlab_search.get_raw_file
+        self._orig = github_search.get_raw_file
 
     def tearDown(self):
-        gitlab_search.get_raw_file = self._orig
+        github_search.get_raw_file = self._orig
 
     def test_dedup_ref_order(self):
         # default_branch == "main" -> refs should be ["main", "master"].
         tried = []
 
-        def fake(gitlab_url, pid, file_path, ref, headers):
+        def fake(api_url, pid, file_path, ref, headers):
             tried.append(ref)
             return _NOT_FOUND
 
-        gitlab_search.get_raw_file = fake
-        result = gitlab_search.fetch_file_text(
-            "http://x/api/v4", {"id": 1, "default_branch": "main"},
+        github_search.get_raw_file = fake
+        result = github_search.fetch_file_text(
+            "https://api.example", {"id": 1, "full_name": "acme/bots", "default_branch": "main"},
             "a.xaml", {})
         self.assertIsNone(result)
         self.assertEqual(tried, ["main", "master"])
@@ -613,24 +624,24 @@ class FetchFileTextTests(unittest.TestCase):
     def test_first_hit_short_circuits(self):
         tried = []
 
-        def fake(gitlab_url, pid, file_path, ref, headers):
+        def fake(api_url, pid, file_path, ref, headers):
             tried.append(ref)
             if ref == "develop":
                 return "<x/>"
             return _NOT_FOUND
 
-        gitlab_search.get_raw_file = fake
-        result = gitlab_search.fetch_file_text(
-            "http://x/api/v4", {"id": 1, "default_branch": "develop"},
+        github_search.get_raw_file = fake
+        result = github_search.fetch_file_text(
+            "https://api.example", {"id": 1, "full_name": "acme/bots", "default_branch": "develop"},
             "a.xaml", {})
         self.assertEqual(result, "<x/>")
         self.assertEqual(tried, ["develop"])
 
     def test_all_404_returns_none(self):
-        gitlab_search.get_raw_file = (
+        github_search.get_raw_file = (
             lambda gu, pid, fp, ref, h: _NOT_FOUND)
-        result = gitlab_search.fetch_file_text(
-            "http://x/api/v4", {"id": 1, "default_branch": "x"},
+        result = github_search.fetch_file_text(
+            "https://api.example", {"id": 1, "full_name": "acme/bots", "default_branch": "x"},
             "a.xaml", {})
         self.assertIsNone(result)
 
@@ -655,7 +666,7 @@ class ExtractXamlRefsTests(unittest.TestCase):
     """extract_xaml_refs on well-formed and malformed XAML (design S8.6)."""
 
     def test_well_formed_extraction(self):
-        refs = gitlab_search.extract_xaml_refs(_GOOD_XAML)
+        refs = github_search.extract_xaml_refs(_GOOD_XAML)
         # Every array key always present.
         for key in ("invoked_workflows", "selectors", "display_names",
                     "arguments", "activities", "text_snippets"):
@@ -676,7 +687,7 @@ class ExtractXamlRefsTests(unittest.TestCase):
         # stripped so ElementTree parses it as XML instead of dropping to the
         # regex fallback. The XML path yields the same structured refs as the
         # BOM-free input.
-        refs = gitlab_search.extract_xaml_refs("\ufeff" + _GOOD_XAML)
+        refs = github_search.extract_xaml_refs("\ufeff" + _GOOD_XAML)
         self.assertEqual(
             refs["invoked_workflows"], ["ReusableUtils/OpenCRMDesk.xaml"])
         self.assertEqual(len(refs["selectors"]), 1)
@@ -692,7 +703,7 @@ class ExtractXamlRefsTests(unittest.TestCase):
             'Selector="sel-text" FilePath=\'*app.exe\' '
             '<tg:TA_HandleExceptions'
         )
-        refs = gitlab_search.extract_xaml_refs(truncated)
+        refs = github_search.extract_xaml_refs(truncated)
         # Returns the dict shape, does not raise.
         for key in ("invoked_workflows", "selectors", "display_names",
                     "arguments", "activities", "text_snippets"):
@@ -719,7 +730,7 @@ class ContentScoringTests(unittest.TestCase):
             "activities": [],
             "text_snippets": [],
         }
-        total, rows, matched = gitlab_search.score_content(
+        total, rows, matched = github_search.score_content(
             ["crm"], refs, path_score=5)
         self.assertEqual(total, 10)
         self.assertIn("crm", matched)
@@ -730,55 +741,56 @@ class ContentScoringTests(unittest.TestCase):
         refs = {k: [] for k in (
             "invoked_workflows", "selectors", "display_names",
             "arguments", "activities", "text_snippets")}
-        total, rows, matched = gitlab_search.score_content(
+        total, rows, matched = github_search.score_content(
             ["crm"], refs, path_score=0)
         self.assertEqual(total, 0)
         self.assertEqual(rows, [])
         self.assertEqual(matched, [])
 
 
-class ContentModeProcessProjectTests(unittest.TestCase):
-    """Content-mode process_project + write_json (design S8.2-9), fetch stubbed."""
+class ContentModeProcessRepositoryTests(unittest.TestCase):
+    """Content-mode process_repository + write_json (design S8.2-9), fetch stubbed."""
 
     def setUp(self):
-        self._orig_get_all_pages = gitlab_search.get_all_pages
-        self._orig_fetch = gitlab_search.fetch_file_text
+        self._orig_get_repo_tree = github_search.get_repo_tree
+        self._orig_fetch = github_search.fetch_file_text
         self.results = []
         self.lock = threading.Lock()
 
     def tearDown(self):
-        gitlab_search.get_all_pages = self._orig_get_all_pages
-        gitlab_search.fetch_file_text = self._orig_fetch
+        github_search.get_repo_tree = self._orig_get_repo_tree
+        github_search.fetch_file_text = self._orig_fetch
 
     def test_content_rows_and_report(self):
-        def fake_tree(url, headers):
+        def fake_tree(api_url, repo, headers):
+            url = repo.get("full_name", "")
             return [
                 {"type": "blob", "path": "Flows/Main.xaml"},
                 {"type": "blob", "path": ".objects/hidden.xaml"},
                 {"type": "blob", "path": "README.md"},
             ]
 
-        def fake_fetch(gitlab_url, project, file_path, headers):
+        def fake_fetch(api_url, repo, file_path, headers):
             self.assertNotIn(".objects", file_path)  # excluded, never fetched
             if file_path == "Flows/Main.xaml":
                 return _GOOD_XAML
             return None
 
-        gitlab_search.get_all_pages = fake_tree
-        gitlab_search.fetch_file_text = fake_fetch
+        github_search.get_repo_tree = fake_tree
+        github_search.fetch_file_text = fake_fetch
 
         config = _config(search_input="crm", search_mode="content")
-        project = {"name": "Repo", "id": 5,
-                   "path_with_namespace": "grp/Repo",
+        repo = {"name": "Repo", "id": 5,
+                   "full_name": "acme/Repo",
                    "default_branch": "main"}
 
-        gitlab_search.process_project(
-            project, 0, 1, config, {"PRIVATE-TOKEN": "x"},
+        github_search.process_repository(
+            repo, 0, 1, config, {"Authorization": "Bearer x"},
             self.results, self.lock)
 
         self.assertEqual(len(self.results), 1)
         entry = self.results[0]
-        self.assertEqual(entry["file_path"], "grp/Repo/Flows/Main.xaml")
+        self.assertEqual(entry["file_path"], "acme/Repo/Flows/Main.xaml")
         self.assertIsNotNone(entry["report"])
         # crm matches the "Open CRM Desk" display name; Main.xaml basename has
         # no crm token -> Activity Reference row.
@@ -805,15 +817,15 @@ class ContentModeProcessProjectTests(unittest.TestCase):
         # write_json emits the S9.2 JSON array to a temp path.
         fd, path = tempfile.mkstemp(suffix=".csv")
         os.close(fd)
-        json_path = gitlab_search.json_path_for(path)
+        json_path = github_search.json_path_for(path)
         try:
             report_objs = [r["report"] for r in self.results]
-            written = gitlab_search.write_json(report_objs, json_path)
+            written = github_search.write_json(report_objs, json_path)
             self.assertEqual(written, json_path)
             with open(json_path, encoding="utf-8") as f:
                 data = json.load(f)
             self.assertIsInstance(data, list)
-            self.assertEqual(data[0]["project"], "Repo")
+            self.assertEqual(data[0]["repository"], "Repo")
             self.assertIn("selectors", data[0])
         finally:
             for p in (path, json_path):
@@ -825,59 +837,60 @@ class ContentModeProcessProjectTests(unittest.TestCase):
         # parser (which would always fail at column 0 and log a spurious
         # "Falling back to text scan for XAML" warning). Assert no such warning
         # is logged while a project.json candidate is processed.
-        def fake_tree(url, headers):
+        def fake_tree(api_url, repo, headers):
+            url = repo.get("full_name", "")
             return [{"type": "blob", "path": "project.json"}]
 
-        def fake_fetch(gitlab_url, project, file_path, headers):
+        def fake_fetch(api_url, repo, file_path, headers):
             return '{\r\n  "name": "SomeProject",\r\n  "main": "Main.xaml"\r\n}'
 
-        gitlab_search.get_all_pages = fake_tree
-        gitlab_search.fetch_file_text = fake_fetch
+        github_search.get_repo_tree = fake_tree
+        github_search.fetch_file_text = fake_fetch
 
         config = _config(search_input="someproject", search_mode="content")
-        project = {"name": "Repo", "id": 7,
-                   "path_with_namespace": "grp/Repo",
+        repo = {"name": "Repo", "id": 7,
+                   "full_name": "acme/Repo",
                    "default_branch": "main"}
 
-        with self.assertLogs("gitlab_search", level="WARNING") as cm:
-            gitlab_search.process_project(
-                project, 0, 1, config, {"PRIVATE-TOKEN": "x"},
+        with self.assertLogs("github_search", level="WARNING") as cm:
+            github_search.process_repository(
+                repo, 0, 1, config, {"Authorization": "Bearer x"},
                 self.results, self.lock)
             # Emit one warning so assertLogs has something and we can assert
             # the XAML-fallback warning specifically is absent.
-            gitlab_search.logger.warning("sentinel")
+            github_search.logger.warning("sentinel")
         self.assertFalse(
             any("Falling back to text scan for XAML" in m for m in cm.output),
             "project.json must not trigger the XAML parser fallback")
 
     def test_path_mode_writes_no_json(self):
         # write_json on an empty report list is a no-op returning None.
-        self.assertIsNone(gitlab_search.write_json([], "ignored.json"))
+        self.assertIsNone(github_search.write_json([], "ignored.json"))
 
 
 class GetRequest404Tests(unittest.TestCase):
     """Regression: get_request still raises on 404 (design S8.3 / S11)."""
 
     def setUp(self):
-        self._orig_do_get = gitlab_search._do_get
+        self._orig_do_get = github_search._do_get
 
     def tearDown(self):
-        gitlab_search._do_get = self._orig_do_get
+        github_search._do_get = self._orig_do_get
 
     def test_404_still_raises(self):
-        gitlab_search._do_get = lambda url, headers: (404, b"")
-        with self.assertRaises(GitLabAPIError):
-            gitlab_search.get_request("http://x/api/v4/groups/1", {})
+        github_search._do_get = lambda url, headers: (404, b"", {})
+        with self.assertRaises(GitHubAPIError):
+            github_search.get_request("https://api.example/users/acme", {})
 
     def test_200_parses_json(self):
-        gitlab_search._do_get = lambda url, headers: (200, b'[{"a":1}]')
+        github_search._do_get = lambda url, headers: (200, b'[{"a":1}]', {})
         self.assertEqual(
-            gitlab_search.get_request("http://x/api/v4/x", {}), [{"a": 1}])
+            github_search.get_request("https://api.example/x", {}), [{"a": 1}])
 
 
 # ---------------------------------------------------------------------------
 # Object-repository matching (content mode only) - all hermetic. The raw-file
-# fetch (fetch_file_text) and tree listing (get_all_pages) are stubbed so NO
+# fetch (fetch_file_text) and tree listing (get_repo_tree) are stubbed so NO
 # network happens. Fixtures reproduce the UiPath .objects tree shape:
 # Library -> App(AcmeHomeScreen) -> AppVersion(1.0.0) -> Screen(BusinessPartner)
 # -> Element(btn_Cancel|btn_OK|BusinessPartnerName), wired by Reference/ParentRef.
@@ -919,50 +932,50 @@ class ObjectRepoHelperTests(unittest.TestCase):
     """Pure helpers for object-repository matching (no network)."""
 
     def test_is_object_repo_metadata(self):
-        self.assertTrue(gitlab_search._is_object_repo_metadata(
+        self.assertTrue(github_search._is_object_repo_metadata(
             "a/.objects/EGg_/.metadata"))
-        self.assertTrue(gitlab_search._is_object_repo_metadata(
+        self.assertTrue(github_search._is_object_repo_metadata(
             ".objects/.metadata"))
         # .type repeats Type and is NOT re-admitted.
-        self.assertFalse(gitlab_search._is_object_repo_metadata(
+        self.assertFalse(github_search._is_object_repo_metadata(
             "a/.objects/EGg_/.type"))
         # .data leaf blobs are NOT re-admitted.
-        self.assertFalse(gitlab_search._is_object_repo_metadata(
+        self.assertFalse(github_search._is_object_repo_metadata(
             "a/.objects/EGg_/.data/ObjectRepositoryScreenData/.content"))
         # ordinary .xaml is not a metadata blob.
-        self.assertFalse(gitlab_search._is_object_repo_metadata(
+        self.assertFalse(github_search._is_object_repo_metadata(
             "a/Flows/Main.xaml"))
         # a .metadata OUTSIDE .objects is not re-admitted.
-        self.assertFalse(gitlab_search._is_object_repo_metadata(
+        self.assertFalse(github_search._is_object_repo_metadata(
             "a/other/.metadata"))
 
     def test_parse_metadata_valid_and_invalid(self):
-        node = gitlab_search.parse_object_repo_metadata(
+        node = github_search.parse_object_repo_metadata(
             _meta("btn_Cancel", "Element", "cnl_", "bpsc"))
         self.assertEqual(node["name"], "btn_Cancel")
         self.assertEqual(node["type"], "Element")
         self.assertEqual(node["reference"], "%s/cnl_" % _LIB)
         self.assertEqual(node["parentRef"], "%s/bpsc" % _LIB)
         # UiPath writes .metadata with a UTF-8 BOM; it must still parse.
-        bom_node = gitlab_search.parse_object_repo_metadata(
+        bom_node = github_search.parse_object_repo_metadata(
             "\ufeff" + _meta("btn_OK", "Element", "ok__", "bpsc"))
         self.assertEqual(bom_node["name"], "btn_OK")
         # Invalid JSON -> None (never raises).
         self.assertIsNone(
-            gitlab_search.parse_object_repo_metadata("{not json"))
+            github_search.parse_object_repo_metadata("{not json"))
         # Non-object JSON -> None.
         self.assertIsNone(
-            gitlab_search.parse_object_repo_metadata("[1, 2, 3]"))
+            github_search.parse_object_repo_metadata("[1, 2, 3]"))
 
     def test_build_tree_and_chain_collapses_appversion(self):
         nodes = [
-            gitlab_search.parse_object_repo_metadata(text)
+            github_search.parse_object_repo_metadata(text)
             for text in _OBJ_TREE.values()
         ]
-        by_ref = gitlab_search.build_object_repo_tree(nodes)
+        by_ref = github_search.build_object_repo_tree(nodes)
         # Library root has no Reference -> not indexed.
         self.assertNotIn("%s/%s" % (_LIB, _LIB), by_ref)
-        chain = gitlab_search.object_repo_chain("%s/cnl_" % _LIB, by_ref)
+        chain = github_search.object_repo_chain("%s/cnl_" % _LIB, by_ref)
         self.assertEqual(
             chain, ["AcmeHomeScreen", "BusinessPartner", "btn_Cancel"])
         # AppVersion '1.0.0' never appears in the chain.
@@ -973,58 +986,59 @@ class ObjectRepoHelperTests(unittest.TestCase):
             "a": {"name": "A", "type": "Element", "parentRef": "b"},
             "b": {"name": "B", "type": "Element", "parentRef": "a"},
         }
-        chain = gitlab_search.object_repo_chain("a", by_ref)
+        chain = github_search.object_repo_chain("a", by_ref)
         # Terminates (no infinite loop) and includes both names once.
         self.assertEqual(sorted(chain), ["A", "B"])
 
     def test_object_repo_terms_preserve_camelcase(self):
         # "BusinessPartner" keeps its word boundary for multi-word detection
         # while the reported term is lower-cased.
-        terms = gitlab_search._object_repo_terms("Cancel, BusinessPartner")
+        terms = github_search._object_repo_terms("Cancel, BusinessPartner")
         self.assertEqual(terms,
                          [("cancel", ["Cancel"]),
                           ("businesspartner", ["Business", "Partner"])])
 
     def test_match_node_friendly_name_only(self):
         self.assertEqual(
-            gitlab_search.match_object_repo_node(
+            github_search.match_object_repo_node(
                 [("cancel", ["Cancel"])], "btn_Cancel"),
             [("cancel", 5)])
         # Screen node matches the whole segment (+10).
         self.assertEqual(
-            gitlab_search.match_object_repo_node(
+            github_search.match_object_repo_node(
                 [("businesspartner", ["Business", "Partner"])],
                 "BusinessPartner"),
             [("businesspartner", 10)])
         # The camelCase term also matches BusinessPartnerName as a run (+5).
         self.assertEqual(
-            gitlab_search.match_object_repo_node(
+            github_search.match_object_repo_node(
                 [("businesspartner", ["Business", "Partner"])],
                 "BusinessPartnerName"),
             [("businesspartner", 5)])
         # Non-matching term -> nothing.
         self.assertEqual(
-            gitlab_search.match_object_repo_node(
+            github_search.match_object_repo_node(
                 [("nomatch", ["nomatch"])], "btn_Cancel"),
             [])
 
 
-class ObjectRepoProcessProjectTests(unittest.TestCase):
+class ObjectRepoProcessRepositoryTests(unittest.TestCase):
     """End-to-end content-mode object-repository behaviour, fetch stubbed."""
 
     def setUp(self):
-        self._orig_get_all_pages = gitlab_search.get_all_pages
-        self._orig_fetch = gitlab_search.fetch_file_text
+        self._orig_get_repo_tree = github_search.get_repo_tree
+        self._orig_fetch = github_search.fetch_file_text
         self.results = []
         self.lock = threading.Lock()
 
     def tearDown(self):
-        gitlab_search.get_all_pages = self._orig_get_all_pages
-        gitlab_search.fetch_file_text = self._orig_fetch
+        github_search.get_repo_tree = self._orig_get_repo_tree
+        github_search.fetch_file_text = self._orig_fetch
 
     def _install_tree(self, fetched):
         """Stub the tree + fetch; record which .objects paths were fetched."""
-        def fake_tree(url, headers):
+        def fake_tree(api_url, repo, headers):
+            url = repo.get("full_name", "")
             blobs = [{"type": "blob", "path": p} for p in _OBJ_TREE]
             blobs.append({"type": "blob", "path": "Flows/Main.xaml"})
             # A .data leaf that must NOT be fetched.
@@ -1032,7 +1046,7 @@ class ObjectRepoProcessProjectTests(unittest.TestCase):
                           "path": ".objects/aphs/ver1/bpsc/.data/x/.content"})
             return blobs
 
-        def fake_fetch(gitlab_url, project, file_path, headers):
+        def fake_fetch(api_url, repo, file_path, headers):
             if ".objects" in file_path:
                 fetched.append(file_path)
                 # Only .metadata under .objects is ever requested.
@@ -1044,18 +1058,18 @@ class ObjectRepoProcessProjectTests(unittest.TestCase):
                 return _GOOD_XAML
             return None
 
-        gitlab_search.get_all_pages = fake_tree
-        gitlab_search.fetch_file_text = fake_fetch
+        github_search.get_repo_tree = fake_tree
+        github_search.fetch_file_text = fake_fetch
 
     def _run(self, search_input):
         fetched = []
         self._install_tree(fetched)
         config = _config(search_input=search_input, search_mode="content")
-        project = {"name": "Repo", "id": 5,
-                   "path_with_namespace": "grp/Repo",
+        repo = {"name": "Repo", "id": 5,
+                   "full_name": "acme/Repo",
                    "default_branch": "main"}
-        gitlab_search.process_project(
-            project, 0, 1, config, {"PRIVATE-TOKEN": "x"},
+        github_search.process_repository(
+            repo, 0, 1, config, {"Authorization": "Bearer x"},
             self.results, self.lock)
         return fetched
 
@@ -1113,7 +1127,8 @@ class ObjectRepoProcessProjectTests(unittest.TestCase):
 
     def test_malformed_metadata_is_skipped(self):
         fetched = []
-        def fake_tree(url, headers):
+        def fake_tree(api_url, repo, headers):
+            url = repo.get("full_name", "")
             return [{"type": "blob", "path": p} for p in (
                 ".objects/.metadata",
                 ".objects/aphs/.metadata",
@@ -1123,20 +1138,20 @@ class ObjectRepoProcessProjectTests(unittest.TestCase):
                 ".objects/aphs/ver1/bad_/.metadata",  # malformed
             )]
 
-        def fake_fetch(gitlab_url, project, file_path, headers):
+        def fake_fetch(api_url, repo, file_path, headers):
             if file_path == ".objects/aphs/ver1/bad_/.metadata":
                 return "{this is not valid json"
             return _OBJ_TREE.get(file_path)
 
-        gitlab_search.get_all_pages = fake_tree
-        gitlab_search.fetch_file_text = fake_fetch
+        github_search.get_repo_tree = fake_tree
+        github_search.fetch_file_text = fake_fetch
         config = _config(search_input="cancel", search_mode="content")
-        project = {"name": "Repo", "id": 5,
-                   "path_with_namespace": "grp/Repo",
+        repo = {"name": "Repo", "id": 5,
+                   "full_name": "acme/Repo",
                    "default_branch": "main"}
         # Must not raise; still matches btn_Cancel.
-        gitlab_search.process_project(
-            project, 0, 1, config, {"PRIVATE-TOKEN": "x"},
+        github_search.process_repository(
+            repo, 0, 1, config, {"Authorization": "Bearer x"},
             self.results, self.lock)
         contexts = [r["matched_context"] for r, _ in self._obj_rows()]
         self.assertEqual(
@@ -1146,20 +1161,20 @@ class ObjectRepoProcessProjectTests(unittest.TestCase):
         self._run("cancel")
         _, entry = self._obj_rows()[0]
         self.assertEqual(
-            entry["file_path"], "grp/Repo/.objects/aphs/ver1/bpsc/cnl_")
+            entry["file_path"], "acme/Repo/.objects/aphs/ver1/bpsc/cnl_")
 
     def test_xlsx_sheets_present(self):
         self._run("cancel")
         fd, path = tempfile.mkstemp(suffix=".xlsx")
         os.close(fd)
         try:
-            gitlab_search.write_xlsx(self.results, path)
+            github_search.write_xlsx(self.results, path)
             self.assertTrue(zipfile.is_zipfile(path))
             names = _xlsx_sheet_names(path)
             self.assertEqual(names, ["Xaml Results", "object Repo Results", "Results Guide"])
             header, rows = _xlsx_sheet_rows(path, 2)  # object Repo Results
             self.assertEqual(header, [
-                "Project", "Matched Term", "Object Chain",
+                "Repository", "Matched Term", "Object Chain",
                 "Node Name", "Node Type"])
             self.assertNotIn("Score", header)
             # The Cancel element row round-trips with chain/name/type.
@@ -1178,11 +1193,11 @@ class ObjectRepoProcessProjectTests(unittest.TestCase):
         fetched = []
         self._install_tree(fetched)
         config = _config(search_input="cancel", search_mode="path")
-        project = {"name": "Repo", "id": 5,
-                   "path_with_namespace": "grp/Repo",
+        repo = {"name": "Repo", "id": 5,
+                   "full_name": "acme/Repo",
                    "default_branch": "main"}
-        gitlab_search.process_project(
-            project, 0, 1, config, {"PRIVATE-TOKEN": "x"},
+        github_search.process_repository(
+            repo, 0, 1, config, {"Authorization": "Bearer x"},
             self.results, self.lock)
         # Path mode ignores .objects entirely: no object-repository rows and
         # no .metadata fetches.
@@ -1196,9 +1211,9 @@ class WriteXlsxTests(unittest.TestCase):
     def _path_record(self):
         """A non-object-repository (path-mode) result record."""
         return {
-            "project": "GoodRepo",
+            "repository": "GoodRepo",
             "score": 10,
-            "file_path": "grp/GoodRepo/reconciler.xaml",
+            "file_path": "acme/GoodRepo/reconciler.xaml",
             "match_reason": "term 'reconciler' equals segment 'reconciler'",
             "rows": [{
                 "match_type": "path",
@@ -1211,9 +1226,9 @@ class WriteXlsxTests(unittest.TestCase):
     def _or_record(self):
         """An object-repository result record (threaded node_name/node_type)."""
         return {
-            "project": "Repo",
+            "repository": "Repo",
             "score": 5,
-            "file_path": "grp/Repo/.objects/aphs/ver1/bpsc/cnl_",
+            "file_path": "acme/Repo/.objects/aphs/ver1/bpsc/cnl_",
             "match_reason": "object-repository match: "
                             "AcmeHomeScreen->BusinessPartner->btn_Cancel",
             "rows": [{
@@ -1231,12 +1246,12 @@ class WriteXlsxTests(unittest.TestCase):
         fd, path = tempfile.mkstemp(suffix=".xlsx")
         os.close(fd)
         self.addCleanup(lambda: os.path.exists(path) and os.remove(path))
-        returned = gitlab_search.write_xlsx(results, path)
+        returned = github_search.write_xlsx(results, path)
         self.assertEqual(returned, path)
         return path
 
     def test_empty_results_writes_nothing(self):
-        self.assertIsNone(gitlab_search.write_xlsx([], "ignored.xlsx"))
+        self.assertIsNone(github_search.write_xlsx([], "ignored.xlsx"))
         self.assertFalse(os.path.exists("ignored.xlsx"))
 
     def test_valid_zip_with_expected_parts(self):
@@ -1260,7 +1275,7 @@ class WriteXlsxTests(unittest.TestCase):
 
         h1, rows1 = _xlsx_sheet_rows(path, 1)
         self.assertEqual(h1, [
-            "Project", "Score", "File Path", "Match Reason",
+            "Repository", "Score", "File Path", "Match Reason",
             "Match Type", "Matched Term", "Matched Context"])
         # Only the non-OR row is on Sheet 1.
         self.assertEqual(len(rows1), 1)
@@ -1270,7 +1285,7 @@ class WriteXlsxTests(unittest.TestCase):
 
         h2, rows2 = _xlsx_sheet_rows(path, 2)
         self.assertEqual(h2, [
-            "Project", "Matched Term", "Object Chain",
+            "Repository", "Matched Term", "Object Chain",
             "Node Name", "Node Type"])
         # Only the OR row is on Sheet 2 with the 5 designed columns (no Score).
         self.assertEqual(len(rows2), 1)
@@ -1287,7 +1302,7 @@ class WriteXlsxTests(unittest.TestCase):
         self.assertEqual(len(rows1), 1)
         h2, rows2 = _xlsx_sheet_rows(path, 2)
         self.assertEqual(h2, [
-            "Project", "Matched Term", "Object Chain",
+            "Repository", "Matched Term", "Object Chain",
             "Node Name", "Node Type"])
         self.assertEqual(rows2, [])  # header-only, zero data rows
 
@@ -1300,7 +1315,7 @@ class WriteXlsxTests(unittest.TestCase):
 
     def test_special_chars_and_unicode_roundtrip(self):
         rec = {
-            "project": "Repo & Co <x>",
+            "repository": "Repo & Co <x>",
             "score": 7,
             "file_path": 'grp/Repo/a & b/<node>/"quote".xaml',
             "match_reason": "selector <wnd app='x' /> & \"q\"",
@@ -1338,33 +1353,34 @@ class ContentOnlyMatchReasonTests(unittest.TestCase):
     """Match Reason is populated for content-only matches (fetch stubbed)."""
 
     def setUp(self):
-        self._orig_get_all_pages = gitlab_search.get_all_pages
-        self._orig_fetch = gitlab_search.fetch_file_text
+        self._orig_get_repo_tree = github_search.get_repo_tree
+        self._orig_fetch = github_search.fetch_file_text
         self.results = []
         self.lock = threading.Lock()
 
     def tearDown(self):
-        gitlab_search.get_all_pages = self._orig_get_all_pages
-        gitlab_search.fetch_file_text = self._orig_fetch
+        github_search.get_repo_tree = self._orig_get_repo_tree
+        github_search.fetch_file_text = self._orig_fetch
 
     def _run(self, search_input, xaml_path, xaml_text):
-        def fake_tree(url, headers):
+        def fake_tree(api_url, repo, headers):
+            url = repo.get("full_name", "")
             return [{"type": "blob", "path": xaml_path}]
 
-        def fake_fetch(gitlab_url, project, file_path, headers):
+        def fake_fetch(api_url, repo, file_path, headers):
             if file_path == xaml_path:
                 return xaml_text
             return None
 
-        gitlab_search.get_all_pages = fake_tree
-        gitlab_search.fetch_file_text = fake_fetch
+        github_search.get_repo_tree = fake_tree
+        github_search.fetch_file_text = fake_fetch
 
         config = _config(search_input=search_input, search_mode="content")
-        project = {"name": "Repo", "id": 5,
-                   "path_with_namespace": "grp/Repo",
+        repo = {"name": "Repo", "id": 5,
+                   "full_name": "acme/Repo",
                    "default_branch": "main"}
-        gitlab_search.process_project(
-            project, 0, 1, config, {"PRIVATE-TOKEN": "x"},
+        github_search.process_repository(
+            repo, 0, 1, config, {"Authorization": "Bearer x"},
             self.results, self.lock)
 
     def test_content_only_match_populates_match_reason(self):
@@ -1396,10 +1412,10 @@ class ContentOnlyMatchReasonTests(unittest.TestCase):
 
         self.assertEqual(len(self.results), 1)
         reason = self.results[0]["match_reason"]
-        _score, reason_parts = gitlab_search.smart_match(
+        _score, reason_parts = github_search.smart_match(
             "business partner", "Business Partner/Main.xaml")
         self.assertEqual(reason,
-                         gitlab_search.render_match_reason(reason_parts))
+                         github_search.render_match_reason(reason_parts))
         self.assertIn("in segment", reason)  # path-style wording
 
 
@@ -1414,7 +1430,7 @@ class RenderContentMatchReasonTests(unittest.TestCase):
              "matched_context": "Click Cancel"},
         ]
         self.assertEqual(
-            gitlab_search.render_content_match_reason(rows),
+            github_search.render_content_match_reason(rows),
             "term 'cancel' matched activity reference 'Click Cancel'")
 
     def test_joins_distinct_clauses_with_semicolon(self):
@@ -1425,51 +1441,52 @@ class RenderContentMatchReasonTests(unittest.TestCase):
              "matched_context": "<btn name='Cancel' />"},
         ]
         self.assertEqual(
-            gitlab_search.render_content_match_reason(rows),
+            github_search.render_content_match_reason(rows),
             "term 'cancel' matched activity 'Click Cancel'; "
             "term 'cancel' matched selector '<btn name='Cancel' />'")
 
     def test_path_row_is_skipped(self):
         rows = [{"match_type": "path", "matched_term": "",
                  "matched_context": ""}]
-        self.assertEqual(gitlab_search.render_content_match_reason(rows), "")
+        self.assertEqual(github_search.render_content_match_reason(rows), "")
 
 
 class ObjectRepoSheetUnaffectedTests(unittest.TestCase):
     """Regression: content-only Match Reason fix leaves Sheet 2 untouched."""
 
     def setUp(self):
-        self._orig_get_all_pages = gitlab_search.get_all_pages
-        self._orig_fetch = gitlab_search.fetch_file_text
+        self._orig_get_repo_tree = github_search.get_repo_tree
+        self._orig_fetch = github_search.fetch_file_text
         self.results = []
         self.lock = threading.Lock()
 
     def tearDown(self):
-        gitlab_search.get_all_pages = self._orig_get_all_pages
-        gitlab_search.fetch_file_text = self._orig_fetch
+        github_search.get_repo_tree = self._orig_get_repo_tree
+        github_search.fetch_file_text = self._orig_fetch
 
     def test_object_repo_records_and_xlsx_sheets_unchanged(self):
-        def fake_tree(url, headers):
+        def fake_tree(api_url, repo, headers):
+            url = repo.get("full_name", "")
             blobs = [{"type": "blob", "path": p} for p in _OBJ_TREE]
             blobs.append({"type": "blob", "path": "Flows/Main.xaml"})
             return blobs
 
-        def fake_fetch(gitlab_url, project, file_path, headers):
+        def fake_fetch(api_url, repo, file_path, headers):
             if file_path in _OBJ_TREE:
                 return _OBJ_TREE[file_path]
             if file_path == "Flows/Main.xaml":
                 return _GOOD_XAML
             return None
 
-        gitlab_search.get_all_pages = fake_tree
-        gitlab_search.fetch_file_text = fake_fetch
+        github_search.get_repo_tree = fake_tree
+        github_search.fetch_file_text = fake_fetch
 
         config = _config(search_input="cancel", search_mode="content")
-        project = {"name": "Repo", "id": 5,
-                   "path_with_namespace": "grp/Repo",
+        repo = {"name": "Repo", "id": 5,
+                   "full_name": "acme/Repo",
                    "default_branch": "main"}
-        gitlab_search.process_project(
-            project, 0, 1, config, {"PRIVATE-TOKEN": "x"},
+        github_search.process_repository(
+            repo, 0, 1, config, {"Authorization": "Bearer x"},
             self.results, self.lock)
 
         # The object-repository row keeps its exact "object-repository match:"
@@ -1490,7 +1507,7 @@ class ObjectRepoSheetUnaffectedTests(unittest.TestCase):
         fd, path = tempfile.mkstemp(suffix=".xlsx")
         os.close(fd)
         try:
-            gitlab_search.write_xlsx(self.results, path)
+            github_search.write_xlsx(self.results, path)
             self.assertEqual(_xlsx_sheet_names(path),
                              ["Xaml Results", "object Repo Results", "Results Guide"])
         finally:
@@ -1499,11 +1516,11 @@ class ObjectRepoSheetUnaffectedTests(unittest.TestCase):
 
 
 class NoThirdPartyImportsTests(unittest.TestCase):
-    """Guard: gitlab_search imports only the standard library."""
+    """Guard: github_search imports only the standard library."""
 
     def test_no_third_party_imports(self):
         import ast
-        with open(gitlab_search.__file__, encoding="utf-8") as f:
+        with open(github_search.__file__, encoding="utf-8") as f:
             tree = ast.parse(f.read())
         stdlib = {
             "csv", "getpass", "json", "logging", "os", "re", "socket",
@@ -1541,7 +1558,7 @@ class MatchTypeClassificationTests(unittest.TestCase):
     """Activity vs Activity Reference; invoked-workflow vs -path."""
 
     def _score(self, terms, refs, file_path=None, path_score=0):
-        return gitlab_search.score_content(
+        return github_search.score_content(
             terms, refs, path_score, file_path=file_path)
 
     def test_activity_when_term_matches_xaml_basename(self):
@@ -1605,36 +1622,37 @@ class PathRowsContentModeTests(unittest.TestCase):
     """Per-term path rows in content mode and path-mode consistency."""
 
     def setUp(self):
-        self._orig_get_all_pages = gitlab_search.get_all_pages
-        self._orig_fetch = gitlab_search.fetch_file_text
+        self._orig_get_repo_tree = github_search.get_repo_tree
+        self._orig_fetch = github_search.fetch_file_text
         self.results = []
         self.lock = threading.Lock()
         self.fetched = []
 
     def tearDown(self):
-        gitlab_search.get_all_pages = self._orig_get_all_pages
-        gitlab_search.fetch_file_text = self._orig_fetch
+        github_search.get_repo_tree = self._orig_get_repo_tree
+        github_search.fetch_file_text = self._orig_fetch
 
     def _run(self, terms, tree, texts, mode="content"):
-        def fake_tree(url, headers):
+        def fake_tree(api_url, repo, headers):
+            url = repo.get("full_name", "")
             return [{"type": "blob", "path": p} for p in tree]
 
-        def fake_fetch(gitlab_url, project, file_path, headers):
+        def fake_fetch(api_url, repo, file_path, headers):
             self.fetched.append(file_path)
             value = texts.get(file_path)
             if isinstance(value, Exception):
                 raise value
             return value
 
-        gitlab_search.get_all_pages = fake_tree
-        gitlab_search.fetch_file_text = fake_fetch
-        project = {"name": "Repo", "id": 5,
-                   "path_with_namespace": "grp/Repo",
+        github_search.get_repo_tree = fake_tree
+        github_search.fetch_file_text = fake_fetch
+        repo = {"name": "Repo", "id": 5,
+                   "full_name": "acme/Repo",
                    "default_branch": "main"}
-        gitlab_search.process_project(
-            project, 0, 1, _config(search_input=terms, search_mode=mode),
-            {"PRIVATE-TOKEN": "x"}, self.results, self.lock)
-        return {e["file_path"][len("grp/Repo/"):]: e for e in self.results}
+        github_search.process_repository(
+            repo, 0, 1, _config(search_input=terms, search_mode=mode),
+            {"Authorization": "Bearer x"}, self.results, self.lock)
+        return {e["file_path"][len("acme/Repo/"):]: e for e in self.results}
 
     def test_path_rows_before_content_rows_and_filled(self):
         xaml = _mk_xaml(display_names=["01 Navigate To Open CRMDesk"])
@@ -1651,9 +1669,9 @@ class PathRowsContentModeTests(unittest.TestCase):
                 "term '%s' " % r["matched_term"]))
             self.assertIn("in segment", r["match_reason"])
         # Record-level reason keeps the joined path wording.
-        _s, parts = gitlab_search.smart_match("reconciler,crm", _CRM_FILE)
+        _s, parts = github_search.smart_match("reconciler,crm", _CRM_FILE)
         self.assertEqual(entry["match_reason"],
-                         gitlab_search.render_match_reason(parts))
+                         github_search.render_match_reason(parts))
         self.assertIsNotNone(entry["report"])
         # Score invariance: path score + capped content bonus (5 + 5 + 5).
         self.assertEqual(entry["score"], 7)  # highest static row score (Activity)
@@ -1671,7 +1689,7 @@ class PathRowsContentModeTests(unittest.TestCase):
         self.assertEqual([r["match_type"]
                           for r in by["Flows/Main.xaml"]["rows"]],
                          ["Activity Reference"])
-        p_score, parts = gitlab_search.smart_match("reconciler,crm", other)
+        p_score, parts = github_search.smart_match("reconciler,crm", other)
         self.assertEqual(p_score, 5)
 
     def test_non_xaml_files_get_path_rows_without_fetch(self):
@@ -1704,7 +1722,7 @@ class PathRowsContentModeTests(unittest.TestCase):
     def test_candidate_fetch_error_still_yields_path_rows(self):
         hit = _REC + "/Teststep/04 Submit.xaml"
         miss = "Flows/Main.xaml"
-        err = GitLabAPIError("boom")
+        err = GitHubAPIError("boom")
         by = self._run("reconciler", [hit, miss], {hit: err, miss: err})
         self.assertEqual(set(by), {hit})
         self.assertIsNone(by[hit]["report"])
@@ -1721,11 +1739,11 @@ class PathRowsContentModeTests(unittest.TestCase):
                   "a/docker-compose.yml\uf03aZone.Identifier",
                   "x.png:zone.identifier", "a/b/Zone.Identifier",
                   "a/Main.xaml.json", "a/Main.xaml.svg"):
-            self.assertTrue(gitlab_search._is_junk_artifact(p), p)
+            self.assertTrue(github_search._is_junk_artifact(p), p)
         for p in ("a/docker-compose.yml", "a/zone.txt",
                   "a/myzoneidentifier.yml"):
-            self.assertFalse(gitlab_search._is_junk_artifact(p), p)
-        self.assertTrue(gitlab_search._is_uipath_sidecar("a/Main.xaml.json"))
+            self.assertFalse(github_search._is_junk_artifact(p), p)
+        self.assertTrue(github_search._is_uipath_sidecar("a/Main.xaml.json"))
 
     def test_zone_identifier_files_dropped_in_content_mode(self):
         tree = ["docker-compose.yml", "docker-compose.yml\uf03aZone.Identifier",
@@ -1744,18 +1762,18 @@ class PathRowsContentModeTests(unittest.TestCase):
                          {"reconciler", "crm"})
         for r in entry["rows"]:
             self.assertTrue(r["matched_context"])
-        _s, parts = gitlab_search.smart_match("reconciler,crm", _CRM_FILE)
+        _s, parts = github_search.smart_match("reconciler,crm", _CRM_FILE)
         self.assertEqual(entry["match_reason"],
-                         gitlab_search.render_match_reason(parts))
+                         github_search.render_match_reason(parts))
 
     def test_build_path_rows_across_segments_and_reason_join(self):
-        _s, parts = gitlab_search.smart_match(
+        _s, parts = github_search.smart_match(
             "business partner", "Business/Partner/x.xaml")
-        rows = gitlab_search._build_path_rows(parts)
+        rows = github_search._build_path_rows(parts)
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["matched_context"], "Business/Partner")
         self.assertEqual(rows[0]["match_reason"],
-                         gitlab_search.render_match_reason(parts))
+                         github_search.render_match_reason(parts))
 
     def test_xlsx_sheet1_path_row_has_term_and_context(self):
         xaml = _mk_xaml(display_names=["01 Navigate To Open CRMDesk"])
@@ -1763,7 +1781,7 @@ class PathRowsContentModeTests(unittest.TestCase):
         fd, out = tempfile.mkstemp(suffix=".xlsx")
         os.close(fd)
         try:
-            gitlab_search.write_xlsx(self.results, out)
+            github_search.write_xlsx(self.results, out)
             _h, data = _xlsx_sheet_rows(out, 1)
         finally:
             os.remove(out)
@@ -1801,8 +1819,8 @@ def _row(match_type, term="t", context="c"):
             "matched_context": context, "match_reason": "r"}
 
 
-def _rec(project, file_path, rows, score=99):
-    return {"project": project, "score": score, "file_path": file_path,
+def _rec(repo, file_path, rows, score=99):
+    return {"repository": repo, "score": score, "file_path": file_path,
             "match_reason": "r", "rows": rows, "report": None}
 
 
@@ -1811,7 +1829,7 @@ class _XlsxTmpMixin(object):
         fd, path = tempfile.mkstemp(suffix=".xlsx")
         os.close(fd)
         self.addCleanup(lambda: os.path.exists(path) and os.remove(path))
-        gitlab_search.write_xlsx(results, path, **kwargs)
+        github_search.write_xlsx(results, path, **kwargs)
         return path
 
 
@@ -1819,25 +1837,25 @@ class StaticScoreTests(_XlsxTmpMixin, unittest.TestCase):
     """Static per-Match-Type scores, Sheet 1 per-row score and sort order."""
 
     def test_match_type_scores_constant(self):
-        self.assertEqual(list(gitlab_search.MATCH_TYPE_SCORES.items()), [
+        self.assertEqual(list(github_search.MATCH_TYPE_SCORES.items()), [
             ("Activity", 7), ("invoked-workflow", 6),
             ("Activity Reference", 5), ("argument", 4),
             ("invoked-workflow-path", 3), ("path", 2), ("selector", 1)])
-        self.assertEqual(list(gitlab_search.MATCH_TYPE_MEANINGS),
-                         list(gitlab_search.MATCH_TYPE_SCORES))
+        self.assertEqual(list(github_search.MATCH_TYPE_MEANINGS),
+                         list(github_search.MATCH_TYPE_SCORES))
 
     def test_static_score_unknown_is_zero(self):
         for bad in ("nope", None, "object-repository", ""):
-            self.assertEqual(gitlab_search.static_score(bad), 0)
+            self.assertEqual(github_search.static_score(bad), 0)
 
     def test_every_row_score_equals_static_score(self):
-        types = list(gitlab_search.MATCH_TYPE_SCORES) + ["bogus"]
+        types = list(github_search.MATCH_TYPE_SCORES) + ["bogus"]
         rec = _rec("P", "a/b.xaml", [_row(t, term=t) for t in types])
         path = self._write([rec])
         _h, rows = _xlsx_sheet_rows(path, 1)
         self.assertEqual(len(rows), 8)
         for r in rows:
-            self.assertEqual(r[1], str(gitlab_search.static_score(r[4])))
+            self.assertEqual(r[1], str(github_search.static_score(r[4])))
         # Score cells are numeric (no t attribute).
         xml = _read_part(path, "xl/worksheets/sheet1.xml")
         self.assertIn('<c r="B2"><v>', xml)
@@ -1876,34 +1894,34 @@ class StaticScoreTests(_XlsxTmpMixin, unittest.TestCase):
     def test_record_and_json_score_is_highest_row_score(self):
         xaml = _mk_xaml(display_names=["01 Navigate To Open CRMDesk"])
         results = []
-        orig = (gitlab_search.get_all_pages, gitlab_search.fetch_file_text)
-        self.addCleanup(lambda: setattr(gitlab_search, "get_all_pages",
+        orig = (github_search.get_repo_tree, github_search.fetch_file_text)
+        self.addCleanup(lambda: setattr(github_search, "get_repo_tree",
                                         orig[0]))
-        self.addCleanup(lambda: setattr(gitlab_search, "fetch_file_text",
+        self.addCleanup(lambda: setattr(github_search, "fetch_file_text",
                                         orig[1]))
-        gitlab_search.get_all_pages = lambda url, h: [
+        github_search.get_repo_tree = lambda a, r, h: [
             {"type": "blob", "path": _CRM_FILE},
             {"type": "blob", "path": "notes/reconciler.txt"}]
-        gitlab_search.fetch_file_text = lambda g, p, f, h: xaml
-        project = {"name": "Repo", "id": 5, "path_with_namespace": "grp/Repo",
+        github_search.fetch_file_text = lambda g, p, f, h: xaml
+        repo = {"name": "Repo", "id": 5, "full_name": "acme/Repo",
                    "default_branch": "main"}
-        gitlab_search.process_project(
-            project, 0, 1, _config(search_input="reconciler,crm",
+        github_search.process_repository(
+            repo, 0, 1, _config(search_input="reconciler,crm",
                                    search_mode="content"),
-            {"PRIVATE-TOKEN": "x"}, results, threading.Lock())
+            {"Authorization": "Bearer x"}, results, threading.Lock())
         by = {e["file_path"]: e for e in results}
-        entry = by["grp/Repo/" + _CRM_FILE]
+        entry = by["acme/Repo/" + _CRM_FILE]
         self.assertEqual(entry["score"], 7)
         self.assertEqual(entry["report"]["score"], 7)
-        txt = by["grp/Repo/notes/reconciler.txt"]
+        txt = by["acme/Repo/notes/reconciler.txt"]
         self.assertEqual(txt["score"], 2)
         self.assertIsNone(txt["report"])
         # JSON keeps its keys and filename convention.
         self.assertEqual(
             set(entry["report"]),
-            {"project", "file_path", "score", "default_branch",
-             "matched_terms"} | set(gitlab_search._REPORT_ARRAY_KEYS))
-        self.assertEqual(gitlab_search.json_path_for("/x/out.xlsx"),
+            {"repository", "file_path", "score", "default_branch",
+             "matched_terms"} | set(github_search._REPORT_ARRAY_KEYS))
+        self.assertEqual(github_search.json_path_for("/x/out.xlsx"),
                          os.path.splitext("/x/out.xlsx")[0] + ".json")
 
     def test_write_xlsx_without_search_terms_backward_compatible(self):
@@ -1970,7 +1988,7 @@ class ResultsGuideSheetTests(_XlsxTmpMixin, unittest.TestCase):
         self.assertEqual(_guide_cells(path)["B2"][0], "a, B")
 
     def test_empty_results_write_nothing(self):
-        self.assertIsNone(gitlab_search.write_xlsx(
+        self.assertIsNone(github_search.write_xlsx(
             [], "ignored_guide.xlsx", search_terms="x"))
         self.assertFalse(os.path.exists("ignored_guide.xlsx"))
 
@@ -1978,10 +1996,10 @@ class ResultsGuideSheetTests(_XlsxTmpMixin, unittest.TestCase):
 class Sheet2OrderRegressionTests(_XlsxTmpMixin, unittest.TestCase):
     """Sheet 2 rows/order are unchanged by the static scoring model."""
 
-    def _or(self, project, score, term, chain):
+    def _or(self, repo, score, term, chain):
         node = chain.split("->")[-1]
-        return {"project": project, "score": score,
-                "file_path": "grp/%s/.objects/%s" % (project, node),
+        return {"repository": repo, "score": score,
+                "file_path": "acme/%s/.objects/%s" % (repo, node),
                 "match_reason": "object-repository match: " + chain,
                 "rows": [{"match_type": "object-repository",
                           "matched_term": term, "matched_context": chain,
@@ -2012,27 +2030,27 @@ class Sheet2OrderRegressionTests(_XlsxTmpMixin, unittest.TestCase):
             self.assertEqual(rows2, expected)
 
     def test_run_search_sheet2_matches_collected_records_order(self):
-        orig = (gitlab_search.get_projects, gitlab_search.get_all_pages,
-                gitlab_search.fetch_file_text)
+        orig = (github_search.get_repositories, github_search.get_repo_tree,
+                github_search.fetch_file_text)
 
         def restore():
-            (gitlab_search.get_projects, gitlab_search.get_all_pages,
-             gitlab_search.fetch_file_text) = orig
+            (github_search.get_repositories, github_search.get_repo_tree,
+             github_search.fetch_file_text) = orig
         self.addCleanup(restore)
-        gitlab_search.get_projects = lambda g, u, h: [
-            {"name": "R1", "id": 1, "path_with_namespace": "grp/R1",
+        github_search.get_repositories = lambda g, u, h, **k: [
+            {"name": "R1", "id": 1, "full_name": "acme/R1",
              "default_branch": "main"},
-            {"name": "R2", "id": 2, "path_with_namespace": "grp/R2",
+            {"name": "R2", "id": 2, "full_name": "acme/R2",
              "default_branch": "main"}]
-        gitlab_search.get_all_pages = lambda url, h: (
+        github_search.get_repo_tree = lambda a, r, h: (
             [{"type": "blob", "path": p} for p in _OBJ_TREE]
             + [{"type": "blob", "path": "Flows/cancel.xaml"}])
-        gitlab_search.fetch_file_text = lambda g, p, f, h: (
+        github_search.fetch_file_text = lambda g, p, f, h: (
             _OBJ_TREE[f] if f in _OBJ_TREE else _GOOD_XAML)
         cfg = _config(search_input="cancel,business partner",
                       search_mode="content", max_threads=1,
                       max_file_threads=1)
-        results = gitlab_search.run_search(cfg)
+        results = github_search.run_search(cfg)
         or_recs = [r for r in results
                    if r["rows"][0]["match_type"] == "object-repository"]
         self.assertTrue(or_recs)
@@ -2042,20 +2060,19 @@ class Sheet2OrderRegressionTests(_XlsxTmpMixin, unittest.TestCase):
         _h, rows2 = _xlsx_sheet_rows(path, 2)
         self.assertEqual(
             [(r[0], r[1], r[2]) for r in rows2],
-            [(r["project"], r["rows"][0]["matched_term"],
+            [(r["repository"], r["rows"][0]["matched_term"],
               r["rows"][0]["matched_context"]) for r in or_recs])
 
 
 class IncludeDotfilesConfigTests(unittest.TestCase):
 
     def _load(self, **extra):
-        env = {"GITLAB_TOKEN": "tok", "GROUP_ID": "1", "SEARCH_TERMS": "yml"}
+        env = {"GITHUB_TOKEN": "tok", "GITHUB_OWNER": "1", "SEARCH_TERMS": "yml"}
         env.update(extra)
-        return gitlab_search.load_config(env=env, is_tty=False)
+        return github_search.load_config(env=env, is_tty=False)
 
-    def test_unset_defaults_to_gitlab_ci(self):
-        self.assertEqual(self._load().include_dotfiles,
-                         frozenset({".gitlab-ci.yml"}))
+    def test_unset_defaults_to_empty(self):
+        self.assertEqual(self._load().include_dotfiles, frozenset())
 
     def test_empty_disables(self):
         self.assertEqual(self._load(INCLUDE_DOTFILES="").include_dotfiles,
@@ -2071,80 +2088,80 @@ class IncludeDotfilesConfigTests(unittest.TestCase):
 
 class IncludeDotfilesExclusionTests(unittest.TestCase):
 
-    ALLOW = frozenset({".gitlab-ci.yml"})
+    ALLOW = frozenset({".travis.yml"})
 
     def _excluded(self, path, allow=ALLOW, names=frozenset()):
-        return gitlab_search.path_is_excluded(
-            gitlab_search.segment_path(path), names, True, allow)
+        return github_search.path_is_excluded(
+            github_search.segment_path(path), names, True, allow)
 
     def test_allowed_when_listed(self):
-        self.assertFalse(self._excluded(".gitlab-ci.yml"))
-        self.assertFalse(self._excluded("project/.gitlab-ci.yml"))
+        self.assertFalse(self._excluded(".travis.yml"))
+        self.assertFalse(self._excluded("project/.travis.yml"))
 
     def test_excluded_when_allow_list_empty(self):
-        self.assertTrue(self._excluded(".gitlab-ci.yml", allow=frozenset()))
+        self.assertTrue(self._excluded(".travis.yml", allow=frozenset()))
 
     def test_dot_folders_still_excluded(self):
-        self.assertTrue(self._excluded(".git/.gitlab-ci.yml"))
-        self.assertTrue(self._excluded(".objects/x/.gitlab-ci.yml"))
+        self.assertTrue(self._excluded(".git/.travis.yml"))
+        self.assertTrue(self._excluded(".objects/x/.travis.yml"))
 
     def test_unlisted_dotfile_excluded(self):
         self.assertTrue(self._excluded(".gitignore"))
 
     def test_case_insensitive(self):
-        self.assertFalse(self._excluded(".GitLab-CI.yml"))
+        self.assertFalse(self._excluded(".Travis.YML"))
 
     def test_exclude_names_still_win(self):
-        self.assertTrue(self._excluded(".gitlab-ci.yml",
-                                       names={"gitlab-ci.yml"}))
+        self.assertTrue(self._excluded(".travis.yml",
+                                       names={"travis.yml"}))
 
     def test_tokens_match_leading_dot_name(self):
-        for term in ("yml", "gitlab-ci", "gitlab", "ci"):
-            score, _ = gitlab_search._smart_match(
-                term, "booking/.gitlab-ci.yml", set(), True, self.ALLOW)
+        for term in ("yml", "travis", "trav"):
+            score, _ = github_search._smart_match(
+                term, "booking/.travis.yml", set(), True, self.ALLOW)
             self.assertGreater(score, 0, term)
 
 
-class IncludeDotfilesProcessProjectTests(unittest.TestCase):
+class IncludeDotfilesProcessRepositoryTests(unittest.TestCase):
 
-    TREE = [".gitlab-ci.yml", "config/db.yml", ".git/config",
-            ".git/.gitlab-ci.yml"]
+    TREE = [".travis.yml", "config/db.yml", ".git/config",
+            ".git/.travis.yml"]
 
     def setUp(self):
-        self._orig_get_all_pages = gitlab_search.get_all_pages
-        self._orig_fetch = gitlab_search.fetch_file_text
+        self._orig_get_repo_tree = github_search.get_repo_tree
+        self._orig_fetch = github_search.fetch_file_text
         self.addCleanup(self._restore)
         self.fetched = []
 
-        gitlab_search.get_all_pages = lambda url, headers: [
+        github_search.get_repo_tree = lambda a, r, h: [
             {"type": "blob", "path": p} for p in self.TREE]
 
-        def fake_fetch(gitlab_url, project, file_path, headers):
+        def fake_fetch(api_url, repo, file_path, headers):
             self.fetched.append(file_path)
             return None
 
-        gitlab_search.fetch_file_text = fake_fetch
+        github_search.fetch_file_text = fake_fetch
 
     def _restore(self):
-        gitlab_search.get_all_pages = self._orig_get_all_pages
-        gitlab_search.fetch_file_text = self._orig_fetch
+        github_search.get_repo_tree = self._orig_get_repo_tree
+        github_search.fetch_file_text = self._orig_fetch
 
     def _run(self, term, **cfg):
         results = []
         config = _config(search_input=term, search_mode="content", **cfg)
-        project = {"name": "booking", "id": 7,
-                   "path_with_namespace": "x/booking",
+        repo = {"name": "booking", "id": 7,
+                   "full_name": "x/booking",
                    "default_branch": "main"}
-        gitlab_search.process_project(
-            project, 0, 1, config, {"PRIVATE-TOKEN": "x"},
+        github_search.process_repository(
+            repo, 0, 1, config, {"Authorization": "Bearer x"},
             results, threading.Lock())
         return results
 
     def test_dotfile_row_present_and_dotfolders_absent(self):
         results = self._run("yml",
-                            include_dotfiles=frozenset({".gitlab-ci.yml"}))
+                            include_dotfiles=frozenset({".travis.yml"}))
         paths = sorted(r["file_path"] for r in results)
-        self.assertEqual(paths, ["x/booking/.gitlab-ci.yml",
+        self.assertEqual(paths, ["x/booking/.travis.yml",
                                  "x/booking/config/db.yml"])
         for r in results:
             self.assertEqual(r["score"], 2)
@@ -2156,16 +2173,334 @@ class IncludeDotfilesProcessProjectTests(unittest.TestCase):
                          ["x/booking/config/db.yml"])
 
     def test_other_terms_match_dotfile(self):
-        for term in ("gitlab-ci", "ci"):
+        for term in ("travis", "trav"):
             results = self._run(
-                term, include_dotfiles=frozenset({".gitlab-ci.yml"}))
+                term, include_dotfiles=frozenset({".travis.yml"}))
             self.assertEqual([r["file_path"] for r in results],
-                             ["x/booking/.gitlab-ci.yml"], term)
+                             ["x/booking/.travis.yml"], term)
             self.assertEqual(results[0]["rows"][0]["match_type"], "path")
 
     def test_no_content_fetch_for_dotfile(self):
-        self._run("yml", include_dotfiles=frozenset({".gitlab-ci.yml"}))
-        self.assertNotIn(".gitlab-ci.yml", self.fetched)
+        self._run("yml", include_dotfiles=frozenset({".travis.yml"}))
+        self.assertNotIn(".travis.yml", self.fetched)
+
+
+# ---------------------------------------------------------------------------
+# GitHub-specific API behaviour (hermetic: _do_get / get_request are stubbed)
+# ---------------------------------------------------------------------------
+class _Headers(dict):
+    """Minimal stand-in for http.client.HTTPMessage (case-sensitive get)."""
+
+
+class GetAllPagesTests(unittest.TestCase):
+    """get_all_pages follows GitHub's Link rel="next" header."""
+
+    def setUp(self):
+        self._orig = github_search._do_get
+        self.addCleanup(lambda: setattr(github_search, "_do_get", self._orig))
+
+    def test_follows_link_next_until_absent(self):
+        pages = {
+            "https://api.example/orgs/acme/repos?type=all&per_page=100": (
+                200, b'[{"n": 1}, {"n": 2}]', _Headers(Link=(
+                    '<https://api.example/next?page=2>; rel="next", '
+                    '<https://api.example/next?page=2>; rel="last"'))),
+            "https://api.example/next?page=2": (
+                200, b'[{"n": 3}]', _Headers()),
+        }
+        seen = []
+
+        def fake(url, headers):
+            seen.append(url)
+            return pages[url]
+
+        github_search._do_get = fake
+        data = github_search.get_all_pages(
+            "https://api.example/orgs/acme/repos?type=all", {})
+        self.assertEqual([d["n"] for d in data], [1, 2, 3])
+        self.assertEqual(len(seen), 2)
+
+    def test_404_raises(self):
+        github_search._do_get = lambda url, headers: (404, b"", _Headers())
+        with self.assertRaises(GitHubAPIError):
+            github_search.get_all_pages("https://api.example/users/x/repos",
+                                        {})
+
+
+class GetRepositoriesTests(unittest.TestCase):
+    """Owner type decides the listing endpoint; forks/archived are filtered."""
+
+    REPOS = [
+        {"name": "a", "full_name": "acme/a", "fork": False, "archived": False},
+        {"name": "b", "full_name": "acme/b", "fork": True, "archived": False},
+        {"name": "c", "full_name": "acme/c", "fork": False, "archived": True},
+    ]
+
+    def setUp(self):
+        orig = (github_search.get_request, github_search.get_all_pages)
+        self.addCleanup(lambda: (
+            setattr(github_search, "get_request", orig[0]),
+            setattr(github_search, "get_all_pages", orig[1])))
+        self.listed = []
+
+        def fake_pages(url, headers):
+            self.listed.append(url)
+            return list(self.REPOS)
+
+        github_search.get_all_pages = fake_pages
+
+    def _stub_request(self, account_type, login=None):
+        def fake(url, headers):
+            if url.endswith("/user"):
+                if login is None:
+                    raise GitHubAPIError("HTTP 403")
+                return {"login": login}
+            return {"type": account_type}
+        github_search.get_request = fake
+
+    def test_organization_uses_orgs_endpoint(self):
+        self._stub_request("Organization")
+        repos = github_search.get_repositories(
+            "acme", "https://api.example", {"Authorization": "Bearer x"})
+        self.assertEqual(self.listed,
+                         ["https://api.example/orgs/acme/repos?type=all"])
+        # Forks skipped by default, archived kept.
+        self.assertEqual([r["name"] for r in repos], ["a", "c"])
+
+    def test_token_owner_lists_private_repos(self):
+        self._stub_request("User", login="Acme")
+        github_search.get_repositories(
+            "acme", "https://api.example", {"Authorization": "Bearer x"})
+        self.assertEqual(self.listed, [
+            "https://api.example/user/repos?affiliation=owner&visibility=all"])
+
+    def test_other_user_uses_public_listing(self):
+        self._stub_request("User", login=None)
+        github_search.get_repositories(
+            "acme", "https://api.example", {"Authorization": "Bearer x"})
+        self.assertEqual(self.listed,
+                         ["https://api.example/users/acme/repos?type=owner"])
+
+    def test_anonymous_never_calls_user_endpoint(self):
+        calls = []
+
+        def fake(url, headers):
+            calls.append(url)
+            return {"type": "User"}
+        github_search.get_request = fake
+        github_search.get_repositories("acme", "https://api.example", {})
+        self.assertEqual(calls, ["https://api.example/users/acme"])
+
+    def test_include_forks_and_exclude_archived(self):
+        self._stub_request("Organization")
+        repos = github_search.get_repositories(
+            "acme", "https://api.example", {}, include_forks=True,
+            include_archived=False)
+        self.assertEqual([r["name"] for r in repos], ["a", "b"])
+
+
+class GetRepoTreeTests(unittest.TestCase):
+
+    def setUp(self):
+        self._orig = github_search.get_request
+        self.addCleanup(
+            lambda: setattr(github_search, "get_request", self._orig))
+
+    def test_uses_default_branch_recursive_tree(self):
+        seen = []
+
+        def fake(url, headers):
+            seen.append(url)
+            return {"tree": [{"path": "Main.xaml", "type": "blob"}],
+                    "truncated": False}
+        github_search.get_request = fake
+        tree = github_search.get_repo_tree(
+            "https://api.example",
+            {"full_name": "acme/bots", "default_branch": "release/1.0"}, {})
+        self.assertEqual(tree, [{"path": "Main.xaml", "type": "blob"}])
+        self.assertEqual(seen, [
+            "https://api.example/repos/acme/bots/git/trees/"
+            "release%2F1.0?recursive=1"])
+
+    def test_truncated_tree_warns(self):
+        github_search.get_request = lambda url, headers: {
+            "tree": [], "truncated": True}
+        with self.assertLogs("github_search", level="WARNING"):
+            github_search.get_repo_tree(
+                "https://api.example",
+                {"full_name": "acme/big", "default_branch": "main"}, {})
+
+
+class DoGetTests(unittest.TestCase):
+    """Status handling of _do_get with urlopen stubbed."""
+
+    def setUp(self):
+        self._orig_open = github_search.urllib.request.urlopen
+        self._orig_sleep = github_search.time.sleep
+        self.sleeps = []
+        github_search.time.sleep = self.sleeps.append
+        self.addCleanup(self._restore)
+
+    def _restore(self):
+        github_search.urllib.request.urlopen = self._orig_open
+        github_search.time.sleep = self._orig_sleep
+
+    @staticmethod
+    def _http_error(code, headers=None):
+        import email.message
+        msg = email.message.Message()
+        for k, v in (headers or {}).items():
+            msg[k] = v
+        return github_search.urllib.error.HTTPError(
+            "https://api.example/x", code, "err", msg, None)
+
+    def test_409_empty_repo_is_returned_then_raised(self):
+        def fake(req, timeout):
+            raise self._http_error(409)
+        github_search.urllib.request.urlopen = fake
+        status, body, _ = github_search._do_get("https://api.example/x", {})
+        self.assertEqual(status, 409)
+        with self.assertRaises(GitHubAPIError):
+            github_search._check_status(status, "https://api.example/x")
+
+    def test_secondary_rate_limit_waits_then_succeeds(self):
+        calls = []
+
+        class Resp:
+            headers = _Headers()
+
+            def getcode(self):
+                return 200
+
+            def read(self):
+                return b"[]"
+
+        def fake(req, timeout):
+            calls.append(1)
+            if len(calls) == 1:
+                raise self._http_error(403, {"Retry-After": "3"})
+            return Resp()
+        github_search.urllib.request.urlopen = fake
+        status, body, _ = github_search._do_get("https://api.example/x", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.sleeps, [3.0])
+
+    def test_long_primary_rate_limit_aborts(self):
+        import time as _time
+        reset = str(int(_time.time()) + 3600)
+
+        def fake(req, timeout):
+            raise self._http_error(403, {"X-RateLimit-Remaining": "0",
+                                         "X-RateLimit-Reset": reset})
+        github_search.urllib.request.urlopen = fake
+        with self.assertRaises(GitHubAPIError) as cm:
+            github_search._do_get("https://api.example/x", {})
+        self.assertIn("rate limit", str(cm.exception))
+        self.assertEqual(self.sleeps, [])
+
+    def test_plain_403_is_not_retried(self):
+        def fake(req, timeout):
+            raise self._http_error(403)
+        github_search.urllib.request.urlopen = fake
+        status, _, _ = github_search._do_get("https://api.example/x", {})
+        self.assertEqual(status, 403)
+        self.assertEqual(self.sleeps, [])
+
+
+class BuildHeadersTests(unittest.TestCase):
+
+    def test_token_sent_as_bearer_with_user_agent(self):
+        h = github_search.build_headers("abc")
+        self.assertEqual(h["Authorization"], "Bearer abc")
+        self.assertIn("User-Agent", h)
+        self.assertEqual(h["Accept"], "application/vnd.github+json")
+
+    def test_anonymous_has_no_authorization(self):
+        self.assertNotIn("Authorization", github_search.build_headers(""))
+
+
+class GitHubConfigTests(unittest.TestCase):
+
+    BASE = {"GITHUB_OWNER": "acme", "SEARCH_TERMS": "Cancel"}
+
+    def _load(self, **extra):
+        env = dict(self.BASE)
+        env.update(extra)
+        return github_search.load_config(env=env, is_tty=False)
+
+    def test_token_is_optional(self):
+        with self.assertLogs("github_search", level="WARNING"):
+            cfg = self._load()
+        self.assertEqual(cfg.token, "")
+
+    def test_owner_is_required(self):
+        with self.assertRaises(ConfigError):
+            github_search.load_config(env={"SEARCH_TERMS": "x"},
+                                      is_tty=False)
+
+    def test_api_url_default_and_override(self):
+        self.assertEqual(self._load(GITHUB_TOKEN="t").api_url,
+                         "https://api.github.com")
+        cfg = self._load(GITHUB_TOKEN="t",
+                         GITHUB_API_URL="https://ghe.example/api/v3/")
+        self.assertEqual(cfg.api_url, "https://ghe.example/api/v3")
+
+    def test_fork_and_archive_flags(self):
+        cfg = self._load(GITHUB_TOKEN="t")
+        self.assertFalse(cfg.include_forks)
+        self.assertTrue(cfg.include_archived)
+        cfg = self._load(GITHUB_TOKEN="t", INCLUDE_FORKS="true",
+                         INCLUDE_ARCHIVED="no")
+        self.assertTrue(cfg.include_forks)
+        self.assertFalse(cfg.include_archived)
+
+    def test_invalid_bool_falls_back(self):
+        with self.assertLogs("github_search", level="WARNING"):
+            cfg = self._load(GITHUB_TOKEN="t", INCLUDE_FORKS="maybe")
+        self.assertFalse(cfg.include_forks)
+
+
+class StepSummaryTests(unittest.TestCase):
+
+    def _results(self):
+        return [
+            {"repository": "bots", "file_path": "acme/bots/A|B.xaml",
+             "score": 7, "match_reason": "",
+             "rows": [{"match_type": "Activity", "matched_term": "cancel",
+                       "matched_context": "Cancel Order"}]},
+            {"repository": "bots", "file_path": "acme/bots/.objects/x",
+             "score": 10, "match_reason": "",
+             "rows": [{"match_type": "object-repository",
+                       "matched_term": "cancel",
+                       "matched_context": "App->Screen->btn_Cancel",
+                       "node_name": "btn_Cancel", "node_type": "Element"}]},
+        ]
+
+    def test_writes_markdown_tables(self):
+        import os
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "summary.md")
+            github_search.write_step_summary(
+                self._results(), path, owner="acme", search_terms="Cancel")
+            text = open(path, encoding="utf-8").read()
+        self.assertIn("**Matching files:** 1 (1 rows)", text)
+        self.assertIn("**Object Repository matches:** 1", text)
+        self.assertIn("`acme/bots/A\\|B.xaml`", text)
+        self.assertIn("App->Screen->btn_Cancel", text)
+
+    def test_no_path_is_a_no_op(self):
+        self.assertIsNone(github_search.write_step_summary(
+            self._results(), ""))
+
+    def test_no_matches_message(self):
+        import os
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "summary.md")
+            github_search.write_step_summary([], path, owner="acme")
+            self.assertIn("No matches found.",
+                          open(path, encoding="utf-8").read())
 
 
 if __name__ == "__main__":

@@ -1,10 +1,42 @@
-# GitLab Intelligent Search Tool
+# GitHub UiPath Search
 
-Searches every project in a GitLab group (including subgroups) for files whose
-repository paths match a set of search terms (Tier 1), optionally inspects the
-contents of UiPath `.xaml`/`project.json` files for structured references
-(Tier 2), scores each match, and writes the results to a timestamped
-three-sheet `.xlsx` workbook (plus a JSON report in content mode).
+Searches every repository of a GitHub **user or organization** for UiPath
+workflows that mention a set of search terms, and reports what it finds.
+
+For each repository it:
+
+1. **Matches file paths** (Tier 1): every file and folder name is tokenized
+   and compared with the terms.
+2. **Reads UiPath content** (Tier 2): each `.xaml` and `project.json` is
+   fetched and its invoked workflows, selectors, activity names, arguments
+   and custom activities are matched.
+3. **Scans the Object Repository**: the friendly names of `.objects` nodes
+   (App -> Screen -> Element).
+
+Results go to a timestamped three-sheet `.xlsx` workbook plus a `.json`
+report. Under GitHub Actions the top matches are also shown on the run page.
+It uses only the Python standard library (3.8+): there is nothing to install.
+
+## Quick start: run it from GitHub Actions
+
+1. Open the repository's **Actions** tab and pick **UiPath Search**.
+2. Click **Run workflow** and fill in:
+   - **search_terms**: comma-separated, e.g. `cancel,business partner`
+   - **owner**: the user or organization to search (blank = this
+     repository's owner)
+   - optionally **include_forks** / **include_archived**
+3. When the run finishes, read the summary on the run page and download the
+   **search-results** artifact (the `.xlsx` workbook and `.json` report).
+
+The workflow uses the built-in `GITHUB_TOKEN`, which can read **public**
+repositories of any owner. To search **private** repositories, create a
+[fine-grained personal access token](https://github.com/settings/personal-access-tokens/new)
+with **Contents: Read-only** and **Metadata: Read-only** on those
+repositories, and save it as a repository secret named **`SEARCH_TOKEN`**
+(Settings -> Secrets and variables -> Actions). The workflow uses it
+automatically when it exists.
+
+The **Tests** workflow runs the unit tests on every push and pull request.
 
 ## Scoring
 
@@ -67,12 +99,12 @@ Every result row whose `Match Type` is **not** `object-repository` (path rows
 and the content-mode Tier-2 rows). Columns, in order (7):
 
 ```
-Project | Score | File Path | Match Reason | Match Type | Matched Term | Matched Context
+Repository | Score | File Path | Match Reason | Match Type | Matched Term | Matched Context
 ```
 
-- `Project`, `Score`, `File Path` — the project name, the static score of this
+- `Repository`, `Score`, `File Path` — the repository name, the static score of this
   row's `Match Type` (see the table above), and the matched repository path.
-  Rows are sorted by `Score` descending, then `Project`, `File Path`,
+  Rows are sorted by `Score` descending, then `Repository`, `File Path`,
   `Matched Term` (case-insensitive).
 - `Match Reason` — a human-readable sentence (always populated) naming the
   term, what it matched, and where. For a path match it names the path, e.g.
@@ -136,14 +168,14 @@ invoked value as stored. For the invoked file
 Only `object-repository` matches (content mode). Columns, in order (5):
 
 ```
-Project | Matched Term | Object Chain | Node Name | Node Type
+Repository | Matched Term | Object Chain | Node Name | Node Type
 ```
 
 There is **no Score column** on this sheet (its values were only ever 10 or 5
 and carried no useful meaning). Row order is unchanged: the best token matches
 still come first, but the number is not shown.
 
-- `Project` — the project name.
+- `Repository` — the repository name.
 - `Matched Term` — the hitting term (lower-cased).
 - `Object Chain` — the `App->Screen->Element` display chain, e.g.
   `AcmeHomeScreen->BusinessPartner->btn_Cancel`.
@@ -164,7 +196,7 @@ Layout:
   scoring table above in descending score order.
 
 All sheets are created with their header row (Sheet 2 may have no data rows if
-no object-repository names matched). A JSON report is always written beside
+no object-repository names matched). A JSON report is written beside
 the workbook (see below).
 
 ## Path exclusion (UiPath internal folders)
@@ -175,8 +207,8 @@ two parts:
 
 - An always-on rule: any path segment that **starts with `.`** is excluded
   (covers `.data`, `.images`, `.design`, `.git`, and any future dot-folder),
-  except a final file name on the `INCLUDE_DOTFILES` allow-list (default
-  `.gitlab-ci.yml`, see below).
+  except a final file name on the `INCLUDE_DOTFILES` allow-list (empty by
+  default, see below).
 - A default explicit set of 11 segment names (matched case-insensitively):
   `.objects, .entities, .local, .tmh, .screenshots, .settings, .templates,
   .storage, .package, .project, .codedworkflows`.
@@ -198,16 +230,16 @@ The `EXCLUDE_PATHS` variable overrides the explicit set:
 Dot-**folders** are always excluded (`.git/`, `.objects/`, `.github/`, ...),
 wherever they appear in the path. The dot-prefix rule is lifted only for the
 final path segment (the file name) when it is on the `INCLUDE_DOTFILES`
-allow-list, which defaults to `.gitlab-ci.yml`. So `booking/.gitlab-ci.yml` is
-found by a term such as `yml` or `gitlab-ci`, but `.git/.gitlab-ci.yml` is
-still excluded. Allowed dot-files are searched **by path only**: like any
+allow-list, which is empty by default. With `INCLUDE_DOTFILES=.travis.yml`,
+`booking/.travis.yml` is found by a term such as `yml` or `travis`, but
+`.git/.travis.yml` is still excluded. Allowed dot-files are searched **by path only**: like any
 non-xaml file, their content is not fetched or searched. The allow-list does
 not bypass `EXCLUDE_PATHS` names.
 
-- **Unset** — `.gitlab-ci.yml`.
+- **Unset** — empty: no dot-files are searched.
 - **A comma-separated list of file names** — replaces the default (names are
   trimmed and compared case-insensitively; the leading dot is part of the
-  name, e.g. `.gitlab-ci.yml,.eslintrc.json`).
+  name, e.g. `.travis.yml,.eslintrc.json`).
 - **Empty string** (`INCLUDE_DOTFILES=`) — allow-list disabled, so every
   dot-file is excluded.
 
@@ -227,7 +259,7 @@ dropped** in every mode, so they never add noise rows.
 ## Scan depth (always a deep scan)
 
 The tool **always** performs the full, deep scan — there is no path-only mode,
-and any `SEARCH_MODE` environment variable is ignored. For every project it
+and any `SEARCH_MODE` environment variable is ignored. For every repository it
 scores file paths (Tier 1) **and**, after excluding UiPath internal folders,
 fetches the raw text of each candidate `.xaml` and `project.json` to extract
 structured UiPath references (invoked workflows, UI selectors, activity display
@@ -236,11 +268,11 @@ against those values. Paths are matched for every non-excluded file (not
 only candidates), while content is fetched only for `.xaml`/`project.json`.
 It also scans the Object Repository (below).
 
-A **JSON report** is always written alongside the `.xlsx`, correlated by
+A **JSON report** is written alongside the `.xlsx` whenever a `.xaml`, `project.json` or Object Repository match exists (path-only matches have no report entry), correlated by
 filename: the workbook stem with a `.json` extension (so
 `results_YYYYMMDD_HHMMSS.xlsx` -> `results_YYYYMMDD_HHMMSS.json`, and
 `out.xlsx` -> `out.json`). It is a JSON array of per-file objects, ordered by
-descending score, each carrying `project`, `file_path`, `score` (the highest
+descending score, each carrying `repository`, `file_path`, `score` (the highest
 static score among that file's Sheet 1 rows),
 `default_branch`, `matched_terms`, and the extracted
 `invoked_workflows`/`selectors`/`display_names`/`arguments`/`activities`/`text_snippets`
@@ -248,7 +280,7 @@ arrays, plus an `object_repository` section.
 
 ### Object Repository matching
 
-In `content` mode the tool additionally scans each project's UiPath **Object
+In `content` mode the tool additionally scans each repository's UiPath **Object
 Repository** and reports every repository node whose friendly name matches a
 search term. UiPath stores the Object Repository under `.objects/` as a tree of
 hash-named folders; the human-readable name of each node lives in a `.metadata`
@@ -282,12 +314,12 @@ entirely. The tree is rebuilt from each node's `Reference`/`ParentRef`
   multi-word run, `+2` for a prefix/suffix of a token. This value is not shown
   in the workbook.
 - **Workbook.** Object-repository matches appear on **Sheet 2
-  (`object Repo Results`)** with its 5 columns: `Project`,
+  (`object Repo Results`)** with its 5 columns: `Repository`,
   `Matched Term` (the hitting term), `Object Chain` (the `->`-joined chain),
   `Node Name` (the last chain element), and `Node Type`
   (`Element`/`Screen`/`App`). The matched node's `.objects` folder path
-  (dirname of its `.metadata`, prefixed with the project's
-  `path_with_namespace`) is recorded on the JSON report; the literal
+  (dirname of its `.metadata`, prefixed with the repository's
+  `owner/name`) is recorded on the JSON report; the literal
   `<object-repository>` is the documented fallback if a node's folder path is
   unavailable.
 - **JSON.** Each such entry's report carries an `object_repository` array; every
@@ -298,70 +330,82 @@ entirely. The tree is rebuilt from each node's `Reference`/`ParentRef`
 
 Object-repository scanning runs **only** in content mode and adds **no new
 environment variable**. A malformed `.metadata` file is skipped with a warning
-and never aborts the project.
+and never aborts the repository.
 
 ## Configuration (environment variables)
 
 | Variable | Required | Default | Notes |
 |----------|----------|---------|-------|
-| `GITLAB_TOKEN` | yes | — | GitLab access token. Never logged. Interactive fallback uses a hidden `getpass` prompt. |
-| `GROUP_ID` | yes | — | Group ID to search (includes subgroups). |
+| `GITHUB_OWNER` | yes | — | GitHub user or organization whose repositories are searched. |
 | `SEARCH_TERMS` | yes | — | Comma-separated terms; compared case-insensitively. |
-| `GITLAB_URL` | no | `https://gitlab.com/api/v4` | API base URL (must include `/api/v4`). Set it to target a self-hosted instance. |
-| `MAX_THREADS` | no | `5` | Positive integer worker count for **project-level** concurrency (how many projects are scanned at once); invalid values fall back to the default. |
-| `MAX_FILE_THREADS` | no | `4` | Positive integer worker count for **per-project** file/metadata fetch concurrency; applies to both the content fetch and the object-repository metadata fetch. Invalid values fall back to the default. |
-| `OUTPUT_FILE` | no | — | Explicit output path. The primary output is a three-sheet `.xlsx`; any extension is normalized to `.xlsx` (e.g. `results.csv` -> `results.xlsx`). If unset, a timestamped `results_YYYYMMDD_HHMMSS.xlsx` is written to the current directory. |
+| `GITHUB_TOKEN` | no | — | GitHub token. Never logged. Without one the tool runs anonymously: public repositories only, 60 API requests/hour. Interactive fallback uses a hidden `getpass` prompt. |
+| `GITHUB_API_URL` | no | `https://api.github.com` | API base URL. For GitHub Enterprise Server use `https://<host>/api/v3`. GitHub Actions sets this automatically. |
+| `INCLUDE_FORKS` | no | `false` | `true` to also search forked repositories. |
+| `INCLUDE_ARCHIVED` | no | `true` | `false` to skip archived repositories. |
+| `MAX_THREADS` | no | `5` | Positive integer: how many **repositories** are scanned at once. Invalid values fall back to the default. |
+| `MAX_FILE_THREADS` | no | `4` | Positive integer: file/metadata fetch concurrency **within** one repository (content and object-repository passes). Invalid values fall back to the default. |
+| `OUTPUT_FILE` | no | — | Explicit output path. Any extension is normalized to `.xlsx` (e.g. `results.csv` -> `results.xlsx`). If unset, a timestamped `results_YYYYMMDD_HHMMSS.xlsx` is written to the current directory. |
 | `OUTPUT_DIR` | no | — | Directory for the timestamped `.xlsx` (used only when `OUTPUT_FILE` is unset). |
-| `EXCLUDE_PATHS` | no | default 11-name set | Overrides the explicit UiPath exclude set (see [Path exclusion](#path-exclusion-uipath-internal-folders)). A comma-separated list replaces the default set (dot-prefix rule stays on); an empty string disables exclusion entirely. Env-only; no interactive prompt. |
-| `INCLUDE_DOTFILES` | no | `.gitlab-ci.yml` | Comma-separated allow-list of dot-file names exempt from the dot-prefix exclusion (final file name only, case-insensitive; dot-folders stay excluded). A list replaces the default; an empty string disables the allow-list. Matched by path only (content is not searched). Env-only. |
+| `EXCLUDE_PATHS` | no | default 11-name set | Overrides the explicit UiPath exclude set (see [Path exclusion](#path-exclusion-uipath-internal-folders)). A comma-separated list replaces the default set (dot-prefix rule stays on); an empty string disables exclusion entirely. Env-only. |
+| `INCLUDE_DOTFILES` | no | empty | Comma-separated allow-list of dot-file names exempt from the dot-prefix exclusion (final file name only, case-insensitive; dot-folders stay excluded). Matched by path only. Env-only. |
 | `LOG_LEVEL` | no | `INFO` | `DEBUG`, `INFO`, `WARNING`, or `ERROR`. |
 
-Peak simultaneous GitLab API calls is approximately `MAX_THREADS` ×
-`MAX_FILE_THREADS` because the per-project fetches run nested inside the
-project-level workers (e.g. `5 × 4 = ~20` concurrent requests). Tune both knobs
-together to stay within your instance's rate limits.
+Resolution precedence for `GITHUB_OWNER`, `SEARCH_TERMS` and `GITHUB_TOKEN`:
+environment variable -> interactive prompt (only when stdin is a TTY). A
+missing owner or search terms is an error; a missing token means anonymous
+access.
 
-Resolution precedence for required values: environment variable -> interactive
-prompt (only when stdin is a TTY) -> clear error if still missing. In CI (no
-TTY) a missing required value fails fast with a logged error.
+### Which repositories are searched
+
+- **Organization**: every repository the token can see
+  (`/orgs/{owner}/repos?type=all`), private ones included.
+- **The token's own user**: all repositories that user owns, private ones
+  included (`/user/repos?affiliation=owner`).
+- **Any other user**: that user's public repositories.
+
+Forks are skipped unless `INCLUDE_FORKS=true`. Each repository is scanned on
+its default branch. Empty repositories are skipped with a warning.
+
+### API usage and rate limits
+
+Each repository costs one call for its file tree (the Git Trees API returns
+the whole tree at once) plus one call per `.xaml`, `project.json` and
+Object Repository `.metadata` file. An authenticated token allows 5,000
+requests/hour (the Actions `GITHUB_TOKEN` allows 1,000 per repository per
+hour). When GitHub reports a rate limit the tool waits for the reset (up to
+15 minutes) and retries; longer waits stop the run with a clear error.
+Peak concurrent requests are about `MAX_THREADS` x `MAX_FILE_THREADS`; lower
+them if GitHub reports secondary rate limits.
+
+GitHub truncates trees above 100,000 entries; such a repository is scanned
+partially and a warning is logged.
 
 ## Run locally
 
-```bash
-GITLAB_TOKEN=glpat-xxxx GROUP_ID=12345 SEARCH_TERMS="config,pipeline" \
-  python gitlab_search.py
+PowerShell:
+
+```powershell
+$env:GITHUB_TOKEN = "<your token>"
+$env:GITHUB_OWNER = "my-org"
+$env:SEARCH_TERMS = "cancel,business partner"
+python github_search.py
 ```
 
-If you omit a required variable while running in an interactive terminal, the
-tool prompts for it (the token prompt is hidden via `getpass`).
+bash:
 
-Requires Python 3.8+ and only the standard library, so there is nothing to
-install. `requirements.txt` is intentionally dependency-free.
+```bash
+GITHUB_TOKEN=<your token> GITHUB_OWNER=my-org SEARCH_TERMS="cancel,business partner" \
+  python github_search.py
+```
 
-## Run via GitLab CI
-
-1. In the project, go to **Settings -> CI/CD -> Variables** and add:
-   - `GITLAB_TOKEN` (set **Masked** and **Protected**)
-   - `GROUP_ID`
-   - `SEARCH_TERMS`
-   - optionally `MAX_THREADS`, `MAX_FILE_THREADS`, `LOG_LEVEL` (and `GITLAB_URL` to target a
-     self-hosted instance)
-2. Go to **Build -> Pipelines -> Run pipeline** (or the Pipelines view) and
-   start the `gitlab-search` job. It is a **manual** job, so it only runs when
-   triggered.
-3. When the job finishes, download the `results_*.xlsx` artifact from the job
-   page.
-
-The pipeline uses the public `python:3.11-slim` image. A `unit-tests` job runs
-the test suite on every pipeline; the manual `gitlab-search` job compile- and
-import-checks the module, fails fast if a required variable is missing, runs
-`python3 gitlab_search.py`, and publishes the `results_*.xlsx` workbook and
-`results_*.json` report as job artifacts.
+Or copy `.env.example` to `.env`, fill it in, and load it into your shell
+(see the comments in that file). If you omit a required variable while
+running in an interactive terminal, the tool prompts for it.
 
 ## Tests
 
 ```bash
-python -m unittest -v test_gitlab_search
+python -m unittest -v test_github_search
 ```
 
-All HTTP calls are mocked; no GitLab access is needed.
+All HTTP calls are stubbed; no network access is needed.

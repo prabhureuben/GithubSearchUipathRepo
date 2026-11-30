@@ -1,7 +1,7 @@
-# gitlab_search.py depends only on the Python standard library.
+# github_search.py depends only on the Python standard library.
 # No third-party packages are required.
 #
 # Requires: Python 3.8+
 #
-# This file exists so the CI step `pip install -r requirements.txt` is a
+# This file exists so `pip install -r requirements.txt` is a
 # harmless no-op. Add a dependency below only if the tool later needs one.

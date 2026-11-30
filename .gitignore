@@ -1,5 +1,6 @@
-# Generated search output (CI collects these as artifacts).
+# Generated search output (GitHub Actions uploads these as an artifact).
 results_*.csv
+results/
 results_*.xlsx
 results_*.json
 
