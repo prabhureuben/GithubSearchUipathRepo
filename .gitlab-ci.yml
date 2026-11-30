@@ -1,0 +1,74 @@
+# GitLab CI/CD pipeline for the GitLab Intelligent Search Tool (gitlab_search.py).
+#
+# Required CI/CD variables (Settings > CI/CD > Variables; do NOT commit secrets):
+#   GITLAB_TOKEN  - PAT with read_api scope. Mark Masked + Protected.
+#   GROUP_ID      - ID of the group to search (subgroups included).
+#
+# Entered PER RUN on the "Run pipeline" screen (declared under variables: below):
+#   SEARCH_TERMS  - Comma-separated search terms, e.g. "config,reconciler".
+#                   Edit it each run; the value here is just the prefilled default.
+#
+# Optional CI/CD variables (override the non-secret defaults declared below):
+#   GITLAB_URL       - API base URL (include /api/v4). Defaults to https://gitlab.com/api/v4.
+#   MAX_THREADS      - Project-level worker thread count (positive integer, default 5).
+#   MAX_FILE_THREADS - Per-project file/metadata fetch concurrency (positive integer, default 4).
+#                      Peak API calls is ~ MAX_THREADS x MAX_FILE_THREADS.
+#   LOG_LEVEL        - DEBUG / INFO / WARNING / ERROR (default INFO).
+#   EXCLUDE_PATHS    - Override the default UiPath exclude set. A comma-separated
+#                      list replaces it (the leading-dot rule stays on); an empty
+#                      string disables exclusion entirely.
+#   INCLUDE_DOTFILES - Comma-separated dot-file names (final file name only,
+#                      case-insensitive) exempt from the dot-prefix exclusion.
+#                      Default .gitlab-ci.yml; a list replaces it; an empty string
+#                      disables the allow-list. Dot-folders stay excluded.
+#
+# The tool always runs the deep (content) scan and writes both an .xlsx (three
+# sheets) and a .json report.
+#
+# The job is gated behind a manual trigger, so it only runs when started from
+# the Pipelines / Run pipeline UI.
+
+variables:
+  SEARCH_TERMS:
+    value: "reconciler,crm,business partner"
+    description: "Comma-separated search terms (case-insensitive). Example: reconciler,crm,business partner"
+
+  MAX_THREADS: "5"
+  MAX_FILE_THREADS: "4"
+  LOG_LEVEL: "INFO"
+
+stages:
+  - test
+  - search
+
+unit-tests:
+  stage: test
+  image: python:3.11-slim
+  script:
+    - python3 --version
+    - python3 -m unittest -v test_gitlab_search
+
+gitlab-search:
+  stage: search
+  image: python:3.11-slim
+  rules:
+    - when: manual
+  script:
+    - python3 -m compileall -q gitlab_search.py
+    - python3 -c "import gitlab_search; print('module imports OK')"
+    # Fail fast if required variables are missing. Without them the script
+    # would fall back to an interactive prompt, which has no TTY in CI.
+    - 'echo "GITLAB_URL=${GITLAB_URL:-<script default>}"'
+    - echo "MAX_THREADS=$MAX_THREADS  MAX_FILE_THREADS=$MAX_FILE_THREADS  LOG_LEVEL=$LOG_LEVEL"
+    - 'echo "GROUP_ID=$GROUP_ID  SEARCH_TERMS=$SEARCH_TERMS"'
+    - '[ -n "$GITLAB_TOKEN" ] || { echo "ERROR: GITLAB_TOKEN is not set."; exit 1; }'
+    - '[ -n "$GROUP_ID" ] || { echo "ERROR: GROUP_ID is not set."; exit 1; }'
+    - '[ -n "$SEARCH_TERMS" ] || { echo "ERROR: SEARCH_TERMS is not set."; exit 1; }'
+    - python3 gitlab_search.py
+    - ls -la results_*.xlsx results_*.json
+  artifacts:
+    when: always
+    paths:
+      - "results_*.xlsx"
+      - "results_*.json"
+    expire_in: 1 week

@@ -1,0 +1,15 @@
+# Generated search output (CI collects these as artifacts).
+results_*.csv
+results_*.xlsx
+results_*.json
+
+# Python caches / virtual envs
+__pycache__/
+*.pyc
+.venv/
+
+# Local environment file (holds the token). Commit .env.example instead.
+.env
+
+# Microsoft Office temporary lock files
+~$*
